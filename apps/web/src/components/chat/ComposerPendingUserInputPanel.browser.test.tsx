@@ -26,10 +26,13 @@ const prompt: PendingUserInput = {
   ],
 };
 
-function panel(onToggleOption: (questionId: string, optionValue: string) => void) {
+function panel(
+  onToggleOption: (questionId: string, optionValue: string) => void,
+  pendingUserInput = prompt,
+) {
   return (
     <ComposerPendingUserInputPanel
-      pendingUserInputs={[prompt]}
+      pendingUserInputs={[pendingUserInput]}
       cwd={undefined}
       threadRef={threadRef}
       respondingRequestIds={[]}
@@ -153,3 +156,39 @@ it.each<{ focus: string; html: string; nested?: boolean; typed: string; toggles:
     expect("value" in focused ? focused.value : focused.textContent).toBe(typed);
   },
 );
+
+it("selects an option's text and follows its links without picking the option", async () => {
+  const onToggleOption = vi.fn();
+  const [question] = prompt.questions;
+  await using screen = await render(
+    panel(onToggleOption, {
+      ...prompt,
+      questions: [
+        {
+          ...question!,
+          options: [{ label: "Incremental", description: "Steps at https://example.com/rollout" }],
+        },
+      ],
+    }),
+  );
+  const label = screen.getByText("Incremental", { exact: true });
+  await expect.element(label).toBeVisible();
+  const { width } = label.element().getBoundingClientRect();
+
+  await userEvent.dragAndDrop(label, label, {
+    sourcePosition: { x: 1, y: 8 },
+    targetPosition: { x: width - 1, y: 8 },
+  });
+  expect(window.getSelection()?.toString()).toBe("Incremental");
+
+  const link = screen.getByRole("link", { name: /example\.com\/rollout/ });
+  await expect.element(link).toHaveAttribute("href", "https://example.com/rollout");
+  const blockNavigation = (event: Event) => event.preventDefault();
+  document.addEventListener("click", blockNavigation, { capture: true });
+  link.element().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  document.removeEventListener("click", blockNavigation, { capture: true });
+  expect(onToggleOption).not.toHaveBeenCalled();
+
+  await screen.getByText("Steps at", { exact: false }).click({ position: { x: 4, y: 4 } });
+  expect(onToggleOption.mock.calls).toEqual([["question", "Incremental"]]);
+});

@@ -1,7 +1,16 @@
 import { type RuntimeRequestId, type ScopedThreadRef } from "@t3tools/contracts";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 import { useGT } from "gt-react";
-import { memo, use, useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  memo,
+  type MouseEvent,
+  use,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { type PendingUserInput } from "../../session-logic";
@@ -148,6 +157,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   };
 
   const selectOptionFromShortcut = useEffectEvent(handleOptionSelection);
+  const optionIdPrefix = useId();
   const backgroundThread = use(BackgroundThreadContext);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes a document keydown listener for digit shortcuts while a question is answerable
@@ -281,57 +291,67 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                   optimisticSingleSelect.optionValue === optionValue;
                 const isSelected =
                   isOptimisticallySelected || draftSelectedOptions?.[index] === true;
-                const className = cn(
-                  questionTextAlign,
-                  "group flex w-full items-start gap-2.5 rounded-md bg-transparent py-1.5 ps-2 sm:ps-1.5 outline-none transition-colors duration-150 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25",
-                  isSelected ? "text-foreground" : "text-foreground/70 hover:bg-muted/30",
-                  (disabled || isResponding) && "opacity-50 cursor-not-allowed",
-                  !disabled && !isResponding && "cursor-pointer",
-                );
-                // The h-5 slots match the label's line box, so the indicator and shortcut stay on its first line.
-                const content = (
-                  <>
-                    <span className="pointer-events-none flex h-5 shrink-0 items-center">
-                      {activeQuestion.multiSelect ? (
-                        <CheckboxMark checked={isSelected} variant="contrast" />
-                      ) : (
-                        <OptionRadio checked={isSelected} />
+                const labelId = `${optionIdPrefix}-${index}`;
+                // The row takes the click and the button only the indicator, so the text stays selectable and its links work.
+                return (
+                  <div key={`${activeQuestion.id}:${optionValue}`}>
+                    <div
+                      onClick={(event) => {
+                        if (!isPlainOptionClick(event)) return;
+                        handleOptionSelection(activeQuestion.id, optionValue);
+                      }}
+                      className={cn(
+                        questionTextAlign,
+                        "group flex w-full items-start gap-2.5 rounded-md py-1.5 ps-2 sm:ps-1.5 transition-colors duration-150 has-focus-visible:ring-1 has-focus-visible:ring-inset has-focus-visible:ring-primary/25",
+                        isSelected ? "text-foreground" : "text-foreground/70 hover:bg-muted/30",
+                        (disabled || isResponding) && "opacity-50 cursor-not-allowed",
+                        !disabled && !isResponding && "cursor-pointer",
                       )}
-                    </span>
-                    <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-                      <span className="text-sm font-medium" dir={textDirection(option.label)}>
-                        {option.label}
-                      </span>
-                      {option.description && option.description !== option.label ? (
+                    >
+                      {/* The h-5 slots match the label's line box, so the indicator and shortcut stay on its first line. */}
+                      <button
+                        type="button"
+                        aria-pressed={isSelected}
+                        aria-labelledby={labelId}
+                        disabled={disabled || isResponding}
+                        className="flex h-5 shrink-0 items-center outline-none disabled:cursor-not-allowed"
+                      >
+                        <span className="pointer-events-none flex">
+                          {activeQuestion.multiSelect ? (
+                            <CheckboxMark checked={isSelected} variant="contrast" />
+                          ) : (
+                            <OptionRadio checked={isSelected} />
+                          )}
+                        </span>
+                      </button>
+                      <div className="min-w-0 flex-1 flex flex-col gap-0.5">
                         <span
-                          className="text-secondary-label text-2xs"
-                          dir={textDirection(option.description)}
+                          id={labelId}
+                          className="text-sm font-medium"
+                          dir={textDirection(option.label)}
                         >
-                          {option.description}
+                          {option.label}
+                        </span>
+                        {option.description && option.description !== option.label ? (
+                          <span
+                            className="text-secondary-label text-2xs"
+                            dir={textDirection(option.description)}
+                          >
+                            <ChatMarkdown
+                              inline
+                              text={option.description}
+                              cwd={cwd}
+                              threadRef={threadRef}
+                            />
+                          </span>
+                        ) : null}
+                      </div>
+                      {index < 9 ? (
+                        <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
+                          <Kbd>{index + 1}</Kbd>
                         </span>
                       ) : null}
                     </div>
-                    {index < 9 ? (
-                      <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
-                        <Kbd>{index + 1}</Kbd>
-                      </span>
-                    ) : null}
-                  </>
-                );
-                // The preview sits outside the button: it can hold links, and a click on a single-select option advances.
-                return (
-                  <div key={`${activeQuestion.id}:${optionValue}`}>
-                    <button
-                      type="button"
-                      aria-pressed={isSelected}
-                      disabled={disabled || isResponding}
-                      onClick={() => {
-                        handleOptionSelection(activeQuestion.id, optionValue);
-                      }}
-                      className={className}
-                    >
-                      {content}
-                    </button>
                     {option.preview ? (
                       <ChatMarkdown
                         text={option.preview}
@@ -351,6 +371,15 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
     </Collapsible>
   );
 });
+
+// A click that ends a text selection, repeats for a word or line selection, or follows a link
+// leaves the option as it is.
+function isPlainOptionClick(event: MouseEvent<HTMLElement>): boolean {
+  if (event.detail > 1) return false;
+  if (event.target instanceof Element && event.target.closest("a")) return false;
+  const selection = window.getSelection();
+  return !selection || selection.isCollapsed || !event.currentTarget.contains(selection.anchorNode);
+}
 
 // Drawn with ui/radio-group's look instead of using its Radio: Radio only checks inside a
 // RadioGroup, whose arrow keys select options and would trip the single-select auto-advance.
