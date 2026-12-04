@@ -44,6 +44,7 @@ import {
 } from "./PlacementWorker.ts";
 import {
   buildPrismSyncRequest,
+  decodePrismStreamResponse,
   type PrismSyncRequest,
   type PrismSyncResponse,
 } from "./prismSync.ts";
@@ -1110,5 +1111,504 @@ describe("Prism placement sync", () => {
       expect(book.remoteCheckedAt).toBeGreaterThan(0);
       yield* worker.close;
     }),
+  );
+
+  it("reports delegate restart state only for app-owned local and remote delegates", () => {
+    const nowMs = Date.parse("2026-11-21T18:30:00.000Z");
+    const parentId = ThreadId.make("thr-parent");
+    const longError = "e".repeat(300);
+    const parent = liveThread({
+      id: parentId,
+      status: "completed",
+      activeRunId: null,
+      settledOverride: "settled",
+      tags: ["placement:coding"],
+    });
+    const localDelegate = liveThread({
+      id: ThreadId.make("thr-local-del"),
+      status: "failed",
+      activeRunId: null,
+      latestRunId: RunId.make("run-del-1"),
+      latestRunCompletedAt: null,
+      updatedAt: DateTime.makeUnsafe("2026-11-21T18:20:00.000Z"),
+      latestRunStopRequested: true,
+      pendingRuntimeRequest: { requestId: "req-1" },
+      pendingBackgroundTasks: [{ id: "bg-1" }],
+      snoozedUntil: DateTime.makeUnsafe(nowMs + 60_000),
+      lastErrorClass: "provider_error",
+      lastError: longError,
+      usageLimitResetAt: "2026-11-21T19:00:00.000Z",
+      creationSource: "mcp",
+      lineage: { parentThreadId: parentId, relationshipToParent: "subagent" },
+    });
+    const remoteDelegate = liveThread({
+      id: ThreadId.make("thr-remote-del"),
+      status: "interrupted",
+      activeRunId: null,
+      latestRunId: RunId.make("run-rem-1"),
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-11-21T18:25:00.000Z"),
+      creationSource: "server",
+      delegatedFrom: { environmentId: "env-a", threadId: "parent-a", taskId: "task-a" },
+      lineage: { parentThreadId: null, relationshipToParent: null },
+    });
+    const nativeSubagent = liveThread({
+      id: ThreadId.make("thr-native-sub"),
+      status: "failed",
+      activeRunId: null,
+      creationSource: "provider",
+      lineage: { parentThreadId: parentId, relationshipToParent: "subagent" },
+    });
+
+    const request = buildPrismSyncRequest({
+      environmentId: "test",
+      providers: [provider],
+      sources: [],
+      settings,
+      threads: [parent, localDelegate, remoteDelegate, nativeSubagent],
+      isLive: () => false,
+      moves: [],
+      nowMs,
+    });
+
+    const byId = new Map(request.threads.map((t) => [t.threadId, t]));
+    expect(byId.get(parentId)).not.toHaveProperty("delegate");
+    expect(byId.get(parentId)).not.toHaveProperty("status");
+    expect(byId.get("thr-native-sub")).not.toHaveProperty("delegate");
+    expect(byId.get("thr-local-del")).toMatchObject({
+      delegate: true,
+      status: "failed",
+      latestRunId: "run-del-1",
+      latestRunCompletedAt: "2026-11-21T18:20:00.000Z",
+      stopRequested: true,
+      waitingForOwner: true,
+      settled: true,
+      snoozed: true,
+      pendingBackgroundWork: true,
+      lastErrorClass: "provider_error",
+      lastError: "e".repeat(240),
+      usageLimitResetAt: "2026-11-21T19:00:00.000Z",
+    });
+    expect(byId.get("thr-remote-del")).toMatchObject({
+      delegate: true,
+      status: "interrupted",
+      latestRunId: "run-rem-1",
+      latestRunCompletedAt: "2026-11-21T18:25:00.000Z",
+    });
+    expect(byId.get("thr-remote-del")).not.toHaveProperty("settled");
+    expect(byId.get("thr-remote-del")).not.toHaveProperty("stopRequested");
+  });
+
+  it.effect("decodes Prism moves both with and without restart kind and prompt", () =>
+    Effect.gen(function* () {
+      const decoded = yield* decodePrismStreamResponse({
+        v: 1,
+        checkedAt: "2026-11-21T18:20:00Z",
+        profiles: [],
+        moves: [
+          davidToOne,
+          {
+            id: "mac:thr-del:run-1:restart:1",
+            threadId: "thr-del",
+            kind: "restart",
+            from: claude("claude-david/claude-opus-5-5"),
+            to: claude("claude-david/claude-opus-5-5"),
+            reason: "Restarting delegate after provider error (attempt 1/3).",
+            prompt: "Continue where you left off. Previous attempt failed.",
+          },
+        ],
+      });
+      expect(decoded.moves?.[0]?.kind).toBeUndefined();
+      expect(decoded.moves?.[0]?.prompt).toBeUndefined();
+      expect(decoded.moves?.[1]?.kind).toBe("restart");
+      expect(decoded.moves?.[1]?.prompt).toBe(
+        "Continue where you left off. Previous attempt failed.",
+      );
+    }),
+  );
+
+  it.effect("executes Prism delegate restarts on same and alternate accounts and acks once", () =>
+    Effect.gen(function* () {
+      const parentId = ThreadId.make("thr-parent");
+      const childId = ThreadId.make("thr-del");
+      const runId = RunId.make("run-fail-1");
+      const david = claude("claude-david/claude-opus-5-5");
+      const one = claude("claude-1/claude-opus-5-5");
+      const parentNotices: Array<unknown> = [];
+      const dispatched: Array<Record<string, unknown> & { readonly type: string }> = [];
+      const requests: Array<PrismSyncRequest> = [];
+      let nowMs = 1_000_000;
+      let activeResponse: PrismSyncResponse = {
+        ...codingResponse([
+          {
+            id: "mac:thr-del:run-fail-1:restart:1",
+            threadId: childId,
+            kind: "restart",
+            from: david,
+            to: david,
+            reason: "Restarting delegate after provider error (attempt 1/3).",
+            prompt: "Prism restart prompt #1",
+          },
+        ]),
+        profiles: [
+          {
+            id: "coding",
+            label: "Coding",
+            entries: [
+              { selection: david, enabled: true },
+              { selection: one, enabled: true },
+            ],
+            next: david,
+            ranked: [
+              { selection: david, state: "ok", reason: "OK", runningThreads: 0 },
+              { selection: one, state: "ok", reason: "OK", runningThreads: 0 },
+            ],
+          },
+        ],
+      };
+      const childThread = liveThread({
+        id: childId,
+        status: "failed",
+        activityRunStatus: undefined,
+        activeRunId: null,
+        latestRunId: runId,
+        latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 90_000),
+        lastErrorClass: "provider_error",
+        creationSource: "mcp",
+        lineage: { parentThreadId: parentId, relationshipToParent: "subagent" },
+      });
+
+      const layer = Layer.mergeAll(
+        ServerSettingsService.layerTest({
+          placementSource: { url: "https://prism.example.test", tokenFile: "/t", enabled: true },
+        }),
+        Layer.succeed(ProviderRegistry.ProviderRegistry, {
+          getProviders: Effect.succeed([provider]),
+        } as unknown as ProviderRegistry.ProviderRegistry["Service"]),
+        Layer.succeed(UsageLimitSources.UsageLimitSources, {
+          current: Effect.succeed([]),
+        } as unknown as UsageLimitSources.UsageLimitSources["Service"]),
+        Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getShellSnapshot: () => Effect.succeed({ threads: [childThread] }),
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: { archivedAt: null, deletedAt: null, settledOverride: null },
+              subagents: [
+                {
+                  id: "sub-1",
+                  origin: "app_owned",
+                  childThreadId: childId,
+                  status: "failed",
+                },
+              ],
+              runs: [],
+              messages: [],
+            }),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+        Layer.succeed(ThreadManagement.ThreadManagementService, {
+          dispatch: (cmd: Record<string, unknown> & { readonly type: string }) => {
+            dispatched.push(cmd);
+            return Effect.void;
+          },
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        Layer.succeed(Orchestrator.OrchestratorV2, {
+          dispatch: (cmd: unknown) => {
+            parentNotices.push(cmd);
+            return Effect.void;
+          },
+        } as unknown as Orchestrator.OrchestratorV2["Service"]),
+        Layer.succeed(FileSystem.FileSystem, {
+          readFileString: () => Effect.succeed("token"),
+        } as unknown as FileSystem.FileSystem),
+      );
+
+      const sweep = yield* makePlacementSweep({
+        prismStream: false,
+        nowMs: () => nowMs,
+        fetchImpl: async (_url, init) => {
+          requests.push(JSON.parse(String(init?.body)) as PrismSyncRequest);
+          return new Response(JSON.stringify(activeResponse), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      }).pipe(Effect.provide(layer), Effect.provideService(PlacementBookRef, makePlacementBook()));
+
+      // Same-account restart: uses Prism's prompt, no parent move notice.
+      yield* sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]).toMatchObject({
+        type: "message.dispatch",
+        threadId: childId,
+        modelSelection: david,
+        text: "Prism restart prompt #1",
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "server",
+      });
+      expect(parentNotices).toHaveLength(0);
+
+      // Next sync acks continued and does not re-dispatch the same instruction; a cross-account
+      // restart instruction dispatches on the alternate account and notifies the parent.
+      nowMs += 31_000;
+      activeResponse = {
+        ...activeResponse,
+        moves: [
+          activeResponse.moves![0]!,
+          {
+            id: "mac:thr-del:run-fail-1:restart:2",
+            threadId: childId,
+            kind: "restart",
+            from: david,
+            to: one,
+            reason: "Restarting delegate on claude-1 after usage limit (attempt 2/3).",
+            prompt: "Prism failover restart prompt #2",
+          },
+        ],
+      };
+      yield* sweep();
+      expect(requests[1]?.moves).toEqual([
+        { id: "mac:thr-del:run-fail-1:restart:1", state: "continued" },
+      ]);
+      expect(dispatched).toHaveLength(2);
+      expect(dispatched[1]).toMatchObject({
+        type: "message.dispatch",
+        threadId: childId,
+        modelSelection: one,
+        text: "Prism failover restart prompt #2",
+        dispatchMode: { type: "start_immediately" },
+      });
+      expect(parentNotices).toHaveLength(1);
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "run was stopped by a user",
+      threadOverrides: { latestRunStopRequested: true },
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: true,
+    },
+    {
+      name: "waiting on owner input",
+      threadOverrides: { pendingRuntimeRequest: { requestId: "req-1" } },
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: true,
+    },
+    {
+      name: "delegate is settled",
+      threadOverrides: { settledOverride: "settled" },
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: true,
+    },
+    {
+      name: "parent thread is archived",
+      threadOverrides: {},
+      parentRecord: {
+        archivedAt: DateTime.makeUnsafe("2026-11-21T18:00:00.000Z"),
+        deletedAt: null,
+        settledOverride: null,
+        cancelled: false,
+      },
+      acceptsNewWork: true,
+    },
+    {
+      name: "delegated task was cancelled on parent",
+      threadOverrides: {},
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: true },
+      acceptsNewWork: true,
+    },
+    {
+      name: "same-account destination no longer accepts new work",
+      threadOverrides: {},
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: false,
+    },
+  ])(
+    "refuses a stale Prism delegate restart and acks failed when $name",
+    ({ threadOverrides, parentRecord, acceptsNewWork }) =>
+      Effect.gen(function* () {
+        const parentId = ThreadId.make("thr-parent");
+        const childId = ThreadId.make("thr-del");
+        const runId = RunId.make("run-fail-1");
+        const david = claude("claude-david/claude-opus-5-5");
+        const dispatched: Array<unknown> = [];
+        const requests: Array<PrismSyncRequest> = [];
+        let nowMs = 1_000_000;
+        const childThread = liveThread({
+          id: childId,
+          status: "failed",
+          activityRunStatus: undefined,
+          activeRunId: null,
+          latestRunId: runId,
+          latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 90_000),
+          lastErrorClass: "provider_error",
+          creationSource: "mcp",
+          lineage: { parentThreadId: parentId, relationshipToParent: "subagent" },
+          ...threadOverrides,
+        });
+        const response: PrismSyncResponse = {
+          v: 1,
+          checkedAt: "2026-11-21T18:20:00Z",
+          profiles: [
+            {
+              id: "coding",
+              label: "Coding",
+              entries: [{ selection: david, enabled: true }],
+              next: acceptsNewWork ? david : null,
+              ranked: [
+                {
+                  selection: david,
+                  state: "ok",
+                  reason: "Near limit",
+                  runningThreads: 0,
+                  acceptsNewWork,
+                },
+              ],
+            },
+          ],
+          moves: [
+            {
+              id: "mac:thr-del:run-fail-1:restart:1",
+              threadId: childId,
+              kind: "restart",
+              from: david,
+              to: david,
+              reason: "Restarting delegate.",
+              prompt: "Continue where you left off.",
+            },
+          ],
+        };
+        const layer = Layer.mergeAll(
+          ServerSettingsService.layerTest({
+            placementSource: { url: "https://prism.example.test", tokenFile: "/t", enabled: true },
+          }),
+          Layer.succeed(ProviderRegistry.ProviderRegistry, {
+            getProviders: Effect.succeed([provider]),
+          } as unknown as ProviderRegistry.ProviderRegistry["Service"]),
+          Layer.succeed(UsageLimitSources.UsageLimitSources, {
+            current: Effect.succeed([]),
+          } as unknown as UsageLimitSources.UsageLimitSources["Service"]),
+          Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+            getShellSnapshot: () => Effect.succeed({ threads: [childThread] }),
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  archivedAt: parentRecord.archivedAt,
+                  deletedAt: parentRecord.deletedAt,
+                  settledOverride: parentRecord.settledOverride,
+                },
+                subagents: [
+                  {
+                    id: "sub-1",
+                    origin: "app_owned",
+                    childThreadId: childId,
+                    ...(parentRecord.cancelled ? { cancelledRunId: runId } : {}),
+                  },
+                ],
+                runs: [],
+                messages: [],
+              }),
+          } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+          Layer.succeed(ThreadManagement.ThreadManagementService, {
+            dispatch: (cmd: unknown) => {
+              dispatched.push(cmd);
+              return Effect.void;
+            },
+          } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+          Layer.succeed(Orchestrator.OrchestratorV2, {
+            dispatch: () => Effect.void,
+          } as unknown as Orchestrator.OrchestratorV2["Service"]),
+          Layer.succeed(FileSystem.FileSystem, {
+            readFileString: () => Effect.succeed("token"),
+          } as unknown as FileSystem.FileSystem),
+        );
+        const sweep = yield* makePlacementSweep({
+          prismStream: false,
+          nowMs: () => nowMs,
+          fetchImpl: async (_url, init) => {
+            requests.push(JSON.parse(String(init?.body)) as PrismSyncRequest);
+            return new Response(JSON.stringify(response), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(PlacementBookRef, makePlacementBook()),
+        );
+
+        yield* sweep();
+        expect(dispatched).toHaveLength(0);
+        nowMs += 31_000;
+        yield* sweep();
+        expect(requests[1]?.moves).toHaveLength(1);
+        expect(requests[1]?.moves?.[0]).toMatchObject({
+          id: "mac:thr-del:run-fail-1:restart:1",
+          state: "failed",
+        });
+      }),
+  );
+
+  it.effect(
+    "defers usage-limit delegate recovery to Prism while online and falls back locally when offline",
+    () =>
+      Effect.gen(function* () {
+        let nowMs = 1_000_000;
+        const david = claude("claude-david/claude-opus-5-5");
+        const one = claude("claude-1/claude-opus-5-5");
+        const delegateThread = liveThread({
+          id: ThreadId.make("thr-del-limit"),
+          status: "failed",
+          activityRunStatus: undefined,
+          activeRunId: null,
+          latestRunId: RunId.make("run-limit-1"),
+          latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 60_000),
+          lastErrorClass: "usage_limit",
+          creationSource: "mcp",
+          lineage: {
+            parentThreadId: ThreadId.make("thr-parent"),
+            relationshipToParent: "subagent",
+          },
+        });
+        const response: PrismSyncResponse = {
+          v: 1,
+          checkedAt: "2026-11-21T18:20:00Z",
+          profiles: [
+            {
+              id: "coding",
+              label: "Coding",
+              entries: [
+                { selection: david, enabled: true },
+                { selection: one, enabled: true },
+              ],
+              next: one,
+              ranked: [
+                { selection: david, state: "exhausted", reason: "Spent", runningThreads: 0 },
+                { selection: one, state: "ok", reason: "Ready", runningThreads: 0 },
+              ],
+            },
+          ],
+          moves: [],
+        };
+        const { worker, dispatched, state } = yield* harness({
+          thread: delegateThread,
+          response,
+          nowMs: () => nowMs,
+        });
+
+        // Prism answered with no restart instruction yet (e.g. in backoff or gave up): do not bypass Prism.
+        yield* worker.sweep();
+        expect(dispatched).toHaveLength(0);
+
+        // Once Prism is unreachable, local fallback resumes the delegate onto the healthy account.
+        state.httpDown = true;
+        nowMs += 31_000;
+        yield* worker.sweep();
+        expect(dispatched.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(1);
+        expect(dispatched[0]).toMatchObject({
+          modelSelection: one,
+          dispatchMode: { type: "start_immediately" },
+        });
+      }),
   );
 });
