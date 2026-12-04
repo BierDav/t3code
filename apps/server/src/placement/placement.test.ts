@@ -827,12 +827,22 @@ describe("Prism placement sync", () => {
     readonly response: PrismSyncResponse;
     readonly nowMs?: () => number;
     readonly prismStream?: ReturnType<typeof fakeSocketFactory>["factory"];
+    readonly parentRecord?:
+      | {
+          readonly archivedAt: DateTime.Utc | null;
+          readonly deletedAt: DateTime.Utc | null;
+          readonly settledOverride: "settled" | null;
+          readonly cancelledRunId?: RunId;
+        }
+      | null
+      | undefined;
   }) =>
     Effect.gen(function* () {
       const dispatched: Array<Record<string, unknown> & { readonly type: string }> = [];
       const fetched: Array<PrismSyncRequest> = [];
       const state = {
         thread: input.thread,
+        response: input.response,
         httpDown: false,
         runs: [] as Array<Record<string, unknown>>,
       };
@@ -848,7 +858,36 @@ describe("Prism placement sync", () => {
         } as unknown as UsageLimitSources.UsageLimitSources["Service"]),
         Layer.succeed(ProjectionStore.ProjectionStoreV2, {
           getShellSnapshot: () => Effect.sync(() => ({ threads: [state.thread] })),
-          getThreadRecords: () => Effect.sync(() => ({ runs: state.runs, messages: [] })),
+          getThreadRecords: () => {
+            if (input.parentRecord === null) {
+              return Effect.fail({ _tag: "ParentLookupError" } as const);
+            }
+            const parent = input.parentRecord ?? {
+              archivedAt: null,
+              deletedAt: null,
+              settledOverride: null,
+            };
+            return Effect.sync(() => ({
+              thread: {
+                archivedAt: parent.archivedAt,
+                deletedAt: parent.deletedAt,
+                settledOverride: parent.settledOverride,
+              },
+              subagents:
+                parent.cancelledRunId === undefined
+                  ? []
+                  : [
+                      {
+                        id: "sub-1",
+                        origin: "app_owned",
+                        childThreadId: state.thread.id,
+                        cancelledRunId: parent.cancelledRunId,
+                      },
+                    ],
+              runs: state.runs,
+              messages: [],
+            }));
+          },
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
         Layer.succeed(ThreadManagement.ThreadManagementService, {
           dispatch: (cmd: Record<string, unknown> & { readonly type: string }) =>
@@ -889,7 +928,7 @@ describe("Prism placement sync", () => {
         fetchImpl: async (_url, init) => {
           fetched.push(JSON.parse(String(init?.body)) as PrismSyncRequest);
           if (state.httpDown) return new Response("try again", { status: 503 });
-          return new Response(JSON.stringify(input.response), {
+          return new Response(JSON.stringify(state.response), {
             status: 200,
             headers: { "content-type": "application/json" },
           });
@@ -1240,15 +1279,17 @@ describe("Prism placement sync", () => {
       let activeResponse: PrismSyncResponse = {
         ...codingResponse([
           {
-            id: "mac:thr-del:run-fail-1:restart:1",
+            id: "mac|restart|thr-del|run-fail-1|1",
             threadId: childId,
             kind: "restart",
             from: david,
             to: david,
             reason: "Restarting delegate after provider error (attempt 1/3).",
             prompt: "Prism restart prompt #1",
+            expectedRunId: runId,
           },
         ]),
+        capabilities: { delegateRestart: true },
         profiles: [
           {
             id: "coding",
@@ -1265,7 +1306,7 @@ describe("Prism placement sync", () => {
           },
         ],
       };
-      const childThread = liveThread({
+      let childThread = liveThread({
         id: childId,
         status: "failed",
         activityRunStatus: undefined,
@@ -1288,7 +1329,7 @@ describe("Prism placement sync", () => {
           current: Effect.succeed([]),
         } as unknown as UsageLimitSources.UsageLimitSources["Service"]),
         Layer.succeed(ProjectionStore.ProjectionStoreV2, {
-          getShellSnapshot: () => Effect.succeed({ threads: [childThread] }),
+          getShellSnapshot: () => Effect.sync(() => ({ threads: [childThread] })),
           getThreadRecords: () =>
             Effect.succeed({
               thread: { archivedAt: null, deletedAt: null, settledOverride: null },
@@ -1347,27 +1388,64 @@ describe("Prism placement sync", () => {
       });
       expect(parentNotices).toHaveLength(0);
 
-      // Next sync acks continued and does not re-dispatch the same instruction; a cross-account
-      // restart instruction dispatches on the alternate account and notifies the parent.
+      // A duplicate restart for the SAME failed run (even with a different instruction ID)
+      // must be refused and acked failed rather than dispatched twice.
       nowMs += 31_000;
       activeResponse = {
         ...activeResponse,
         moves: [
           activeResponse.moves![0]!,
           {
-            id: "mac:thr-del:run-fail-1:restart:2",
+            id: "mac|restart|thr-del|run-fail-1|2",
+            threadId: childId,
+            kind: "restart",
+            from: david,
+            to: one,
+            reason: "Duplicate restart for already-restarted run-fail-1.",
+            prompt: "Should not dispatch",
+            expectedRunId: runId,
+          },
+        ],
+      };
+      yield* sweep();
+      expect(requests[1]?.moves).toEqual([
+        { id: "mac|restart|thr-del|run-fail-1|1", state: "continued" },
+      ]);
+      expect(dispatched).toHaveLength(1);
+      expect(parentNotices).toHaveLength(0);
+
+      // After a new failed run arrives, a cross-account restart with matching expectedRunId
+      // dispatches on the alternate account and notifies the parent.
+      const run2Id = RunId.make("run-fail-2");
+      childThread = liveThread({
+        ...childThread,
+        latestRunId: run2Id,
+        latestRunCompletedAt: DateTime.makeUnsafe(nowMs),
+        lastErrorClass: "usage_limit",
+      });
+      nowMs += 31_000;
+      activeResponse = {
+        ...activeResponse,
+        moves: [
+          {
+            id: "mac|restart|thr-del|run-fail-2|1",
             threadId: childId,
             kind: "restart",
             from: david,
             to: one,
             reason: "Restarting delegate on claude-1 after usage limit (attempt 2/3).",
             prompt: "Prism failover restart prompt #2",
+            expectedRunId: run2Id,
           },
         ],
       };
       yield* sweep();
-      expect(requests[1]?.moves).toEqual([
-        { id: "mac:thr-del:run-fail-1:restart:1", state: "continued" },
+      expect(requests[2]?.moves).toEqual([
+        {
+          id: "mac|restart|thr-del|run-fail-1|2",
+          state: "failed",
+          detail: "this failed run was already restarted",
+        },
       ]);
       expect(dispatched).toHaveLength(2);
       expect(dispatched[1]).toMatchObject({
@@ -1387,18 +1465,27 @@ describe("Prism placement sync", () => {
       threadOverrides: { latestRunStopRequested: true },
       parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
       acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
     },
     {
       name: "waiting on owner input",
       threadOverrides: { pendingRuntimeRequest: { requestId: "req-1" } },
       parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
       acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
     },
     {
       name: "delegate is settled",
       threadOverrides: { settledOverride: "settled" },
       parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
       acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
     },
     {
       name: "parent thread is archived",
@@ -1410,30 +1497,84 @@ describe("Prism placement sync", () => {
         cancelled: false,
       },
       acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
     },
     {
       name: "delegated task was cancelled on parent",
       threadOverrides: {},
       parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: true },
       acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
+    },
+    {
+      name: "parent lookup fails (fail closed)",
+      threadOverrides: {},
+      parentRecord: null,
+      acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
     },
     {
       name: "same-account destination no longer accepts new work",
       threadOverrides: {},
       parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
       acceptsNewWork: false,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
+    },
+    {
+      name: "destination model is missing from the current profile (fail closed)",
+      threadOverrides: {},
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: true,
+      targetInProfile: false,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: false,
+    },
+    {
+      name: "expectedRunId does not match the live thread's latestRunId",
+      threadOverrides: {},
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-stale-0",
+      flipRunningOnReread: false,
+    },
+    {
+      name: "live thread started running before dispatch re-read",
+      threadOverrides: {},
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: "run-fail-1",
+      flipRunningOnReread: true,
     },
   ])(
     "refuses a stale Prism delegate restart and acks failed when $name",
-    ({ threadOverrides, parentRecord, acceptsNewWork }) =>
+    ({
+      threadOverrides,
+      parentRecord,
+      acceptsNewWork,
+      targetInProfile,
+      expectedRunId,
+      flipRunningOnReread,
+    }) =>
       Effect.gen(function* () {
         const parentId = ThreadId.make("thr-parent");
         const childId = ThreadId.make("thr-del");
         const runId = RunId.make("run-fail-1");
         const david = claude("claude-david/claude-opus-5-5");
+        const one = claude("claude-1/claude-opus-5-5");
         const dispatched: Array<unknown> = [];
         const requests: Array<PrismSyncRequest> = [];
         let nowMs = 1_000_000;
+        let snapshotCalls = 0;
         const childThread = liveThread({
           id: childId,
           status: "failed",
@@ -1449,6 +1590,7 @@ describe("Prism placement sync", () => {
         const response: PrismSyncResponse = {
           v: 1,
           checkedAt: "2026-11-21T18:20:00Z",
+          capabilities: { delegateRestart: true },
           profiles: [
             {
               id: "coding",
@@ -1468,13 +1610,14 @@ describe("Prism placement sync", () => {
           ],
           moves: [
             {
-              id: "mac:thr-del:run-fail-1:restart:1",
+              id: "mac|restart|thr-del|run-fail-1|1",
               threadId: childId,
               kind: "restart",
               from: david,
-              to: david,
+              to: targetInProfile ? david : one,
               reason: "Restarting delegate.",
               prompt: "Continue where you left off.",
+              expectedRunId,
             },
           ],
         };
@@ -1489,25 +1632,44 @@ describe("Prism placement sync", () => {
             current: Effect.succeed([]),
           } as unknown as UsageLimitSources.UsageLimitSources["Service"]),
           Layer.succeed(ProjectionStore.ProjectionStoreV2, {
-            getShellSnapshot: () => Effect.succeed({ threads: [childThread] }),
-            getThreadRecords: () =>
-              Effect.succeed({
-                thread: {
-                  archivedAt: parentRecord.archivedAt,
-                  deletedAt: parentRecord.deletedAt,
-                  settledOverride: parentRecord.settledOverride,
-                },
-                subagents: [
-                  {
-                    id: "sub-1",
-                    origin: "app_owned",
-                    childThreadId: childId,
-                    ...(parentRecord.cancelled ? { cancelledRunId: runId } : {}),
-                  },
-                ],
-                runs: [],
-                messages: [],
+            getShellSnapshot: () =>
+              Effect.sync(() => {
+                snapshotCalls += 1;
+                if (flipRunningOnReread && snapshotCalls === 2) {
+                  return {
+                    threads: [
+                      liveThread({
+                        ...childThread,
+                        status: "running",
+                        activityRunStatus: "running",
+                        activeRunId: RunId.make("run-manual-2"),
+                        latestRunId: RunId.make("run-manual-2"),
+                      }),
+                    ],
+                  };
+                }
+                return { threads: [childThread] };
               }),
+            getThreadRecords: () =>
+              parentRecord === null
+                ? Effect.fail({ _tag: "ParentLookupError" } as const)
+                : Effect.succeed({
+                    thread: {
+                      archivedAt: parentRecord.archivedAt,
+                      deletedAt: parentRecord.deletedAt,
+                      settledOverride: parentRecord.settledOverride,
+                    },
+                    subagents: [
+                      {
+                        id: "sub-1",
+                        origin: "app_owned",
+                        childThreadId: childId,
+                        ...(parentRecord.cancelled ? { cancelledRunId: runId } : {}),
+                      },
+                    ],
+                    runs: [],
+                    messages: [],
+                  }),
           } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
           Layer.succeed(ThreadManagement.ThreadManagementService, {
             dispatch: (cmd: unknown) => {
@@ -1543,14 +1705,14 @@ describe("Prism placement sync", () => {
         yield* sweep();
         expect(requests[1]?.moves).toHaveLength(1);
         expect(requests[1]?.moves?.[0]).toMatchObject({
-          id: "mac:thr-del:run-fail-1:restart:1",
+          id: "mac|restart|thr-del|run-fail-1|1",
           state: "failed",
         });
       }),
   );
 
   it.effect(
-    "defers usage-limit delegate recovery to Prism while online and falls back locally when offline",
+    "defers usage-limit delegate recovery only when Prism advertises delegateRestart and preserves safety guards on legacy/offline paths",
     () =>
       Effect.gen(function* () {
         let nowMs = 1_000_000;
@@ -1563,6 +1725,109 @@ describe("Prism placement sync", () => {
           activeRunId: null,
           latestRunId: RunId.make("run-limit-1"),
           latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 60_000),
+          lastErrorClass: "usage_limit",
+          creationSource: "mcp",
+          lineage: {
+            parentThreadId: ThreadId.make("thr-parent"),
+            relationshipToParent: "subagent",
+          },
+        });
+        const baseResponse: PrismSyncResponse = {
+          v: 1,
+          checkedAt: "2026-11-21T18:20:00Z",
+          capabilities: { delegateRestart: true },
+          profiles: [
+            {
+              id: "coding",
+              label: "Coding",
+              entries: [
+                { selection: david, enabled: true },
+                { selection: one, enabled: true },
+              ],
+              next: one,
+              ranked: [
+                { selection: david, state: "exhausted", reason: "Spent", runningThreads: 0 },
+                { selection: one, state: "ok", reason: "Ready", runningThreads: 0 },
+              ],
+            },
+          ],
+          moves: [],
+        };
+        const { worker, dispatched, fetched, state } = yield* harness({
+          thread: delegateThread,
+          response: baseResponse,
+          nowMs: () => nowMs,
+        });
+
+        // 1. Prism advertises delegateRestart and gives no restart yet -> defer locally.
+        yield* worker.sweep();
+        expect(dispatched).toHaveLength(0);
+
+        // 2. Even if an in-flight legacy move (kind omitted) arrives while delegateRestart is true,
+        //    T3 refuses it so it cannot bypass Prism restart backoff/cap.
+        nowMs += 31_000;
+        state.response = {
+          ...baseResponse,
+          moves: [
+            {
+              id: "legacy-move-1",
+              threadId: delegateThread.id,
+              from: david,
+              to: one,
+              reason: "Exhausted",
+            },
+          ],
+        };
+        yield* worker.sweep();
+        expect(dispatched).toHaveLength(0);
+
+        // 3. Talking to an older Prism that omits capabilities.delegateRestart keeps local
+        //    usage-limit recovery working — unless a safety guard refuses (e.g. user stop).
+        nowMs += 31_000;
+        state.thread = liveThread({ ...delegateThread, latestRunStopRequested: true });
+        state.response = {
+          v: 1,
+          checkedAt: "2026-11-21T18:20:00Z",
+          profiles: baseResponse.profiles,
+          moves: [],
+        };
+        yield* worker.sweep();
+        expect(fetched[2]?.moves).toEqual([
+          {
+            id: "legacy-move-1",
+            state: "failed",
+            detail: "delegate restarts require a restart instruction",
+          },
+        ]);
+        expect(dispatched).toHaveLength(0);
+
+        // Clearing the user-stop flag allows older-Prism local failover to proceed.
+        nowMs += 31_000;
+        state.thread = delegateThread;
+        yield* worker.sweep();
+        expect(dispatched.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(1);
+        expect(dispatched[0]).toMatchObject({
+          modelSelection: one,
+          dispatchMode: { type: "start_immediately" },
+        });
+      }),
+  );
+
+  it.effect(
+    "refuses offline usage-limit reset resume and failover for stopped or parent-cancelled delegates",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = 1_000_000;
+        const david = claude("claude-david/claude-opus-5-5");
+        const one = claude("claude-1/claude-opus-5-5");
+        const resetSoonThread = liveThread({
+          id: ThreadId.make("thr-del-reset"),
+          status: "failed",
+          activityRunStatus: undefined,
+          activeRunId: null,
+          latestRunId: RunId.make("run-limit-reset"),
+          latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 10 * 60_000),
+          usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 5_000)),
           lastErrorClass: "usage_limit",
           creationSource: "mcp",
           lineage: {
@@ -1591,24 +1856,19 @@ describe("Prism placement sync", () => {
           moves: [],
         };
         const { worker, dispatched, state } = yield* harness({
-          thread: delegateThread,
+          thread: resetSoonThread,
           response,
           nowMs: () => nowMs,
+          parentRecord: {
+            archivedAt: null,
+            deletedAt: null,
+            settledOverride: null,
+            cancelledRunId: RunId.make("run-limit-reset"),
+          },
         });
-
-        // Prism answered with no restart instruction yet (e.g. in backoff or gave up): do not bypass Prism.
+        state.httpDown = true;
         yield* worker.sweep();
         expect(dispatched).toHaveLength(0);
-
-        // Once Prism is unreachable, local fallback resumes the delegate onto the healthy account.
-        state.httpDown = true;
-        nowMs += 31_000;
-        yield* worker.sweep();
-        expect(dispatched.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(1);
-        expect(dispatched[0]).toMatchObject({
-          modelSelection: one,
-          dispatchMode: { type: "start_immediately" },
-        });
       }),
   );
 });

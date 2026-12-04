@@ -285,20 +285,21 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
       const parent = yield* projections
         .getThreadRecords(parentId, ["subagents"])
         .pipe(Effect.option);
-      if (Option.isSome(parent) && parent.value.thread !== undefined) {
-        if (
-          parent.value.thread.archivedAt !== null ||
-          parent.value.thread.deletedAt !== null ||
-          parent.value.thread.settledOverride === "settled"
-        ) {
-          return "parent thread is no longer active";
-        }
-        const task = parent.value.subagents?.find(
-          (candidate) => candidate.origin === "app_owned" && candidate.childThreadId === thread.id,
-        );
-        if (task?.cancelledRunId !== undefined && task.cancelledRunId === thread.latestRunId) {
-          return "delegated task was cancelled";
-        }
+      if (Option.isNone(parent) || parent.value.thread === undefined) {
+        return "parent thread could not be verified";
+      }
+      if (
+        parent.value.thread.archivedAt !== null ||
+        parent.value.thread.deletedAt !== null ||
+        parent.value.thread.settledOverride === "settled"
+      ) {
+        return "parent thread is no longer active";
+      }
+      const task = parent.value.subagents?.find(
+        (candidate) => candidate.origin === "app_owned" && candidate.childThreadId === thread.id,
+      );
+      if (task?.cancelledRunId !== undefined && task.cancelledRunId === thread.latestRunId) {
+        return "delegated task was cancelled";
       }
     }
     return null;
@@ -782,6 +783,8 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
       });
     }
 
+    const prismHandlesDelegateRestarts = prismResponse?.capabilities?.delegateRestart === true;
+
     // When Prism answered, carry out its move instructions instead of local move decisions.
     if (prismResponse !== null) {
       const threadsById = new Map(shell.threads.map((thread) => [thread.id, thread]));
@@ -814,7 +817,10 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
               });
         const target = decision?.ranked.find((entry) => sameEntry(entry.selection, prismMove.to));
         if (
-          ((isRestart || !inPlace(prismMove)) &&
+          (isRestart &&
+            (decision === null || target === undefined || !placementAcceptsNewWork(target))) ||
+          (!isRestart &&
+            !inPlace(prismMove) &&
             target !== undefined &&
             !placementAcceptsNewWork(target)) ||
           placementLimitedUntil(book, prismMove.to, nowMs) !== null
@@ -828,19 +834,63 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
         }
         const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
         if (isRestart) {
-          const refusal = yield* restartRefusalReason(thread, nowMs);
+          // Re-read live thread state right before dispatch to guard against stale instructions.
+          const freshShell = yield* projections.getShellSnapshot({ location: "active" });
+          const freshThread = freshShell.threads.find((candidate) => candidate.id === thread.id);
+          if (freshThread === undefined || freshThread.archivedAt !== null) {
+            pendingAcks.push({
+              id: prismMove.id,
+              state: "failed",
+              detail: "thread is no longer active",
+            });
+            continue;
+          }
+          if (!sameEntry(freshThread.modelSelection, prismMove.from)) {
+            pendingAcks.push({
+              id: prismMove.id,
+              state: "failed",
+              detail: "the source account changed",
+            });
+            continue;
+          }
+          if (placementProfileOfTags(freshThread.tags) !== profileId) {
+            pendingAcks.push({
+              id: prismMove.id,
+              state: "failed",
+              detail: "the placement profile changed",
+            });
+            continue;
+          }
+          const refusal = yield* restartRefusalReason(freshThread, nowMs);
           if (refusal !== null) {
             pendingAcks.push({ id: prismMove.id, state: "failed", detail: refusal });
             continue;
           }
-          const runId = thread.latestRunId!;
-          handledFailures.add(`${thread.id}:${runId}`);
+          const runId = freshThread.latestRunId!;
+          if (prismMove.expectedRunId !== undefined && runId !== prismMove.expectedRunId) {
+            pendingAcks.push({
+              id: prismMove.id,
+              state: "failed",
+              detail: "the failed run changed",
+            });
+            continue;
+          }
+          const failureKey = `${freshThread.id}:${runId}`;
+          if (handledFailures.has(failureKey)) {
+            pendingAcks.push({
+              id: prismMove.id,
+              state: "failed",
+              detail: "this failed run was already restarted",
+            });
+            continue;
+          }
+          handledFailures.add(failureKey);
           yield* threads
             .dispatch({
               type: "message.dispatch",
               commandId: CommandId.make(`placement-restart:${prismMove.id}`),
               messageId: MessageId.make(`placement-restart:${prismMove.id}`),
-              threadId: thread.id,
+              threadId: freshThread.id,
               modelSelection: prismMove.to,
               text: prismMove.prompt ?? `Continue where you left off. ${prismMove.reason}`,
               attachments: [],
@@ -852,7 +902,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
               Effect.andThen(
                 Effect.gen(function* () {
                   recordMove(book, {
-                    threadId: thread.id,
+                    threadId: freshThread.id,
                     from: prismMove.from,
                     to: prismMove.to,
                     reason: prismMove.reason,
@@ -860,7 +910,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
                     state: "continued",
                   });
                   pendingAcks.push({ id: prismMove.id, state: "continued" });
-                  yield* recordMoveNotice(thread, {
+                  yield* recordMoveNotice(freshThread, {
                     kind: "restart",
                     runId,
                     from: prismMove.from,
@@ -869,7 +919,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
                     at,
                   });
                   if (!inPlace(prismMove)) {
-                    yield* notifyParent(thread, {
+                    yield* notifyParent(freshThread, {
                       runId,
                       from: prismMove.from,
                       to: prismMove.to,
@@ -879,7 +929,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
                     }).pipe(
                       Effect.catchCause((cause) =>
                         Effect.logWarning("placement.parent-notice-failed", {
-                          threadId: thread.id,
+                          threadId: freshThread.id,
                           cause,
                         }),
                       ),
@@ -889,14 +939,14 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
               ),
               Effect.catchCause((cause) =>
                 Effect.gen(function* () {
-                  handledFailures.delete(`${thread.id}:${runId}`);
+                  handledFailures.delete(failureKey);
                   pendingAcks.push({
                     id: prismMove.id,
                     state: "failed",
                     detail: "restart dispatch failed",
                   });
                   yield* Effect.logWarning("placement.delegate-restart-failed", {
-                    threadId: thread.id,
+                    threadId: freshThread.id,
                     cause,
                   });
                 }),
@@ -941,6 +991,21 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
           thread.latestRunId !== null &&
           thread.pendingRuntimeRequest === null
         ) {
+          if (isRestartableDelegate(thread)) {
+            if (prismHandlesDelegateRestarts) {
+              pendingAcks.push({
+                id: prismMove.id,
+                state: "failed",
+                detail: "delegate restarts require a restart instruction",
+              });
+              continue;
+            }
+            const refusal = yield* restartRefusalReason(thread, nowMs);
+            if (refusal !== null) {
+              pendingAcks.push({ id: prismMove.id, state: "failed", detail: refusal });
+              continue;
+            }
+          }
           if (
             decision !== null &&
             placementWaitsForReset({
@@ -959,8 +1024,17 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
             });
             continue;
           }
+          const failureKey = `${thread.id}:${thread.latestRunId}`;
+          if (handledFailures.has(failureKey)) {
+            pendingAcks.push({
+              id: prismMove.id,
+              state: "failed",
+              detail: "this failed run was already continued",
+            });
+            continue;
+          }
           // The local usage-limit continuation below must not continue it a second time.
-          handledFailures.add(`${thread.id}:${thread.latestRunId}`);
+          handledFailures.add(failureKey);
           yield* continueOn(thread, {
             runId: thread.latestRunId,
             from: prismMove.from,
@@ -971,6 +1045,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.gen(function* () {
+                handledFailures.delete(failureKey);
                 pendingAcks.push({
                   id: prismMove.id,
                   state: "failed",
@@ -1042,8 +1117,9 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
         continue;
       const profileId = placementProfileOfTags(thread.tags);
       if (profileId === null || thread.archivedAt !== null || queuedMoves.has(thread.id)) continue;
-      // While Prism answers, it owns delegate restarts (including usage-limit backoff and caps).
-      if (prismDecidesMoves && !isLive(thread) && isRestartableDelegate(thread)) continue;
+      const isDelegate = isRestartableDelegate(thread);
+      // Defer delegate usage-limit recovery only when Prism advertises delegateRestart support.
+      if (prismHandlesDelegateRestarts && !isLive(thread) && isDelegate) continue;
       const decision = decideProfile(book, {
         profileId,
         settings: activeSettings,
@@ -1053,6 +1129,9 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
         useLocal: !prismDecidesMoves,
       });
       if (decision === null) continue;
+      if (!isLive(thread) && isDelegate && (yield* restartRefusalReason(thread, nowMs)) !== null) {
+        continue;
+      }
 
       // A limit that resets soon is waited for on the same account, which keeps its prompt
       // cache, unless another account must take work before its weekly allowance is wasted.

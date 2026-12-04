@@ -113,12 +113,18 @@ export const PrismSyncMoveSchema = Schema.Struct({
   to: ModelSelection,
   reason: Schema.String,
   prompt: Schema.optional(Schema.String),
+  expectedRunId: Schema.optional(Schema.String),
 });
 export type PrismSyncMove = typeof PrismSyncMoveSchema.Type;
+
+export const PrismSyncCapabilitiesSchema = Schema.Struct({
+  delegateRestart: Schema.optional(Schema.Boolean),
+});
 
 export const PrismSyncResponseSchema = Schema.Struct({
   v: Schema.Literal(1),
   checkedAt: Schema.String,
+  capabilities: Schema.optional(PrismSyncCapabilitiesSchema),
   policy: Schema.optional(PlacementPolicy),
   profiles: Schema.Array(PrismSyncProfileSchema),
   moves: Schema.optional(Schema.Array(PrismSyncMoveSchema)),
