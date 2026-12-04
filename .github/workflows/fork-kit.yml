@@ -65,3 +65,13 @@ jobs:
           name: fork-kit-result
           path: ${{ steps.fork-kit.outputs.report }}
           retention-days: 30
+      # A conflict needs a person: fail the run, so Prism (which dispatched it)
+      # raises an alert instead of the run passing while nothing ships.
+      - name: Fail on a merge conflict
+        if: steps.fork-kit.outputs.outcome == 'conflict'
+        env:
+          PR_URL: ${{ steps.fork-kit.outputs.pr-url }}
+          UPSTREAM: ${{ steps.fork-kit.outputs.upstream-ref }}
+        run: |
+          echo "::error::Merging upstream $UPSTREAM conflicts; resolve it in $PR_URL"
+          exit 1
