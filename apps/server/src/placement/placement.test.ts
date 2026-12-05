@@ -28,14 +28,20 @@ import {
 } from "./delegateRestart.ts";
 import {
   decideProfile,
+  forgetUnlinkedPeerCooldowns,
   makePlacementBook,
+  type PlacementBook,
   PlacementBookRef,
   recordPeerCooldowns,
   recordPlacementLimit,
   recordSessionSample,
   shareablePlacementCooldowns,
 } from "./PlacementBook.ts";
-import { answerPeerCooldowns, exchangePeerCooldowns } from "./PlacementPeerCooldowns.ts";
+import {
+  answerPeerCooldowns,
+  exchangePeerCooldowns,
+  localCooldownFingerprint,
+} from "./PlacementPeerCooldowns.ts";
 import { launchProfileId } from "./placementLaunch.ts";
 import { pickLeavesProfile, placementTagCommands } from "./placementPick.ts";
 import {
@@ -387,6 +393,7 @@ describe("local placement decisions", () => {
     const t0 = 1_000_000;
     recordPeerCooldowns(
       book,
+      { environmentId: "env-a" },
       [{ key: "claudeAgent/claude-david", until: DateTime.makeUnsafe(t0 + 60_000) }],
       t0,
     );
@@ -405,33 +412,153 @@ describe("placement cooldowns across linked environments", () => {
   const t0 = 1_000_000;
   const at = (ms: number) => DateTime.makeUnsafe(ms);
 
-  it("shares its own rejections, spent readings and what peers reported, never expired ones", () => {
+  /** The latest end any live peer report gives an account, as the book holds it. */
+  const peerUntil = (book: PlacementBook, key: string) =>
+    Math.max(
+      0,
+      ...[...book.peerCooldownsBySource.values()].map(
+        (peer) => peer.byAccount.get(key)?.until ?? 0,
+      ),
+    ) || undefined;
+
+  it("shares its own rejections and spent readings, never peers' or expired ones", () => {
     const book = makePlacementBook();
     recordPlacementLimit(book, david, t0, t0 + 60_000);
+    recordPlacementLimit(book, claude("guess/x"), t0, Number.NaN);
     book.spentUntilByAccount = new Map([
       ["codex/work", t0 + 120_000],
       ["claudeAgent/gone", t0 - 1],
     ]);
     recordPeerCooldowns(
       book,
+      { environmentId: "env-a" },
       [
-        { key: "claudeAgent/claude-david", until: at(t0 + 30_000) },
+        { key: "claudeAgent/claude-david", until: at(t0 + 90_000) },
         { key: "claudeAgent/claude-1", until: at(t0 + 90_000) },
-        { key: "claudeAgent/old", until: at(t0 - 5) },
       ],
       t0,
     );
     expect(shareablePlacementCooldowns(book, t0)).toEqual([
-      { key: "claudeAgent/claude-1", until: at(t0 + 90_000) },
       { key: "claudeAgent/claude-david", until: at(t0 + 60_000) },
+      { key: "claudeAgent/guess", until: at(t0 + 10 * 60_000), guessed: true },
       { key: "codex/work", until: at(t0 + 120_000) },
     ]);
   });
 
+  it("shares at most what one exchange may carry, the latest-ending first", () => {
+    const book = makePlacementBook();
+    book.spentUntilByAccount = new Map(
+      Array.from({ length: 600 }, (_, index) => [`codex/a${index}`, t0 + 1_000 + index] as const),
+    );
+    const shared = shareablePlacementCooldowns(book, t0);
+    expect(shared).toHaveLength(500);
+    expect(shared.some(({ key }) => key === "codex/a99")).toBe(false);
+    expect(shared.some(({ key }) => key === "codex/a100")).toBe(true);
+  });
+
+  it("ignores resets that drift by milliseconds when deciding to tell peers", () => {
+    const book = makePlacementBook();
+    book.spentUntilByAccount = new Map([["codex/work", t0 + 3_600_000 + 12]]);
+    const before = localCooldownFingerprint(book, t0);
+    book.spentUntilByAccount = new Map([["codex/work", t0 + 3_600_000 + 987]]);
+    expect(localCooldownFingerprint(book, t0)).toBe(before);
+    book.spentUntilByAccount = new Map([["codex/work", t0 + 7_200_000]]);
+    expect(localCooldownFingerprint(book, t0)).not.toBe(before);
+  });
+
   it("caps a cooldown a peer reports at eight days", () => {
     const book = makePlacementBook();
-    recordPeerCooldowns(book, [{ key: "claudeAgent/x", until: at(t0 + 365 * 86_400_000) }], t0);
-    expect(book.peerLimitedUntilByAccount.get("claudeAgent/x")).toBe(t0 + 8 * 86_400_000);
+    recordPeerCooldowns(
+      book,
+      { environmentId: "env-a" },
+      [{ key: "claudeAgent/x", until: at(t0 + 365 * 86_400_000) }],
+      t0,
+    );
+    expect(peerUntil(book, "claudeAgent/x")).toBe(t0 + 8 * 86_400_000);
+  });
+
+  it("drops a peer's cooldown once it stops reporting it, and never echoes it back", () => {
+    const book = makePlacementBook();
+    const input = { profileId: "coding", settings: codingSettings(), providers: [provider] };
+    const spent = [{ key: "claudeAgent/claude-david", until: at(t0 + 3_600_000) }];
+    recordPeerCooldowns(book, { environmentId: "env-a" }, spent, t0);
+    recordPeerCooldowns(book, { linkSessionId: "session-b" }, spent, t0);
+    // Neither peer hears its own cooldown back.
+    expect(shareablePlacementCooldowns(book, t0)).toEqual([]);
+    expect(decideProfile(book, { ...input, now: t0 + 1 })?.next).toEqual(one);
+    // env-a cleared it; session-b still reports it.
+    recordPeerCooldowns(book, { environmentId: "env-a" }, [], t0 + 60_000);
+    expect(decideProfile(book, { ...input, now: t0 + 60_001 })?.next).toEqual(one);
+    recordPeerCooldowns(book, { linkSessionId: "session-b" }, [], t0 + 60_000);
+    expect(peerUntil(book, "claudeAgent/claude-david")).toBeUndefined();
+    expect(decideProfile(book, { ...input, now: t0 + 60_001 })?.next).toEqual(david);
+  });
+
+  it("forgets an unlinked peer's reports, and a silent peer's after ten minutes", () => {
+    const book = makePlacementBook();
+    const spent = (key: string) => [{ key, until: at(t0 + 3_600_000) }];
+    recordPeerCooldowns(book, { environmentId: "env-a" }, spent("codex/a"), t0);
+    recordPeerCooldowns(book, { environmentId: "env-b" }, spent("codex/b"), t0);
+    recordPeerCooldowns(book, { linkSessionId: "session-c" }, spent("codex/c"), t0);
+    forgetUnlinkedPeerCooldowns(book, ["env-b"]);
+    expect(peerUntil(book, "codex/a")).toBeUndefined();
+    expect(peerUntil(book, "codex/b")).toBe(t0 + 3_600_000);
+    expect(peerUntil(book, "codex/c")).toBe(t0 + 3_600_000);
+    recordPeerCooldowns(book, { environmentId: "env-b" }, spent("codex/b"), t0 + 11 * 60_000);
+    expect(peerUntil(book, "codex/c")).toBeUndefined();
+    expect(peerUntil(book, "codex/b")).toBe(t0 + 3_600_000);
+  });
+
+  it("does not wait on a reset a peer only guessed", () => {
+    const input = { profileId: "coding", settings: codingSettings(), providers: [provider] };
+    const thread = profileThread({
+      id: ThreadId.make("thr-del"),
+      status: "failed",
+      activityRunStatus: undefined,
+      activeRunId: null,
+      latestRunId: RunId.make("run-fail-1"),
+      latestRunCompletedAt: DateTime.makeUnsafe(t0),
+      lastErrorClass: "usage_limit",
+      lastError: null,
+    });
+    const restart = (guessed: boolean) => {
+      const book = makePlacementBook();
+      recordPeerCooldowns(
+        book,
+        { environmentId: "env-a" },
+        [
+          {
+            key: "claudeAgent/claude-david",
+            until: at(t0 + 10 * 60_000),
+            ...(guessed ? { guessed: true } : {}),
+          },
+        ],
+        t0,
+      );
+      const decision = decideProfile(book, { ...input, now: t0 + 1 })!;
+      const own = decision.ranked.find((entry) => entry.selection === david);
+      return {
+        own,
+        outcome: evaluateDelegateRestart({
+          thread,
+          failedAt: t0,
+          usageLimitResetAt: Number.NaN,
+          decision,
+          policy: DEFAULT_PLACEMENT_POLICY,
+          history: [],
+          now: t0 + 60_000,
+        }),
+      };
+    };
+    const guessed = restart(true);
+    expect(guessed.own?.state).toBe("exhausted");
+    expect(guessed.own?.session).toBeUndefined();
+    expect(guessed.outcome.type).not.toBe("waiting_for_reset");
+    const reported = restart(false);
+    expect(reported.own?.session?.resetsAt).toBe(
+      DateTime.formatIso(DateTime.makeUnsafe(t0 + 10 * 60_000)),
+    );
+    expect(reported.outcome).toEqual({ type: "waiting_for_reset" });
   });
 
   it("takes cooldowns only from a full-access link, and answers every link", () => {
@@ -440,22 +567,21 @@ describe("placement cooldowns across linked environments", () => {
     const exchange = { cooldowns: [{ key: "claudeAgent/claude-david", until: at(t0 + 5_000) }] };
     const supervised = answerPeerCooldowns({
       book,
-      caller: { access: "approve-changes" as never },
+      caller: { access: "approve-changes" as never, sessionId: "session-b" as never },
       exchange,
       now: t0,
     });
     expect(supervised.cooldowns.map((cooldown) => cooldown.key)).toEqual(["claudeAgent/claude-1"]);
-    expect(book.peerLimitedUntilByAccount.size).toBe(0);
+    expect(book.peerCooldownsBySource.size).toBe(0);
     const full = answerPeerCooldowns({
       book,
-      caller: { access: "full-access" },
+      caller: { access: "full-access", sessionId: "session-b" as never },
       exchange,
       now: t0,
     });
-    expect(full.cooldowns.map((cooldown) => cooldown.key)).toEqual([
-      "claudeAgent/claude-1",
-      "claudeAgent/claude-david",
-    ]);
+    // What the caller reported counts here, and is not echoed back.
+    expect(full.cooldowns.map((cooldown) => cooldown.key)).toEqual(["claudeAgent/claude-1"]);
+    expect(peerUntil(book, "claudeAgent/claude-david")).toBe(t0 + 5_000);
   });
 
   it.effect("sends its cooldowns to every link and keeps what they answer", () =>
@@ -479,7 +605,7 @@ describe("placement cooldowns across linked environments", () => {
         { peer: "env-a", keys: ["claudeAgent/claude-david"] },
         { peer: "env-b", keys: ["claudeAgent/claude-david"] },
       ]);
-      expect(book.peerLimitedUntilByAccount.get("codex/work")).toBe(t0 + 30_000);
+      expect(peerUntil(book, "codex/work")).toBe(t0 + 30_000);
     }),
   );
 });
