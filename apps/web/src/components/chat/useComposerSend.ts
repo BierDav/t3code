@@ -160,6 +160,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
+import { markThreadAutoPlaced } from "../../autoPlacedThreadStore";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { SessionPhase } from "../../types";
 import type { DraftSessionState } from "../../composerDraftStore";
@@ -1521,6 +1522,14 @@ export function useComposerSend(input: ComposerSendInput) {
     const sentDraftThreadRef = isLocalDraftThread
       ? scopeThreadRef(environmentId, threadIdForSend)
       : null;
+    // Read before the draft is finalized away: whether Auto machine selection chose this machine.
+    const sentDraftSession =
+      sentDraftThreadRef && draftId !== null
+        ? useComposerDraftStore.getState().getDraftSession(draftId)
+        : null;
+    const sentToAutoPlacedMachine =
+      sentDraftSession?.environmentSelection !== "manual" &&
+      sentDraftSession?.loadBalancedEnvironmentId === environmentId;
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
     clearComposerDraftContent(composerDraftTarget);
@@ -1686,6 +1695,9 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (sentDraftThreadRef && sentToAutoPlacedMachine) {
+          markThreadAutoPlaced(sentDraftThreadRef);
+        }
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,
