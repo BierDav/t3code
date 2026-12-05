@@ -2064,4 +2064,66 @@ describe("Prism placement sync", () => {
         });
       }),
   );
+
+  it.effect(
+    "settleQueuedMoves fails closed and acks failed when the saved destination is removed or unavailable",
+    () =>
+      Effect.gen(function* () {
+        let nowMs = 1_000_000;
+        const david = claude("claude-david/claude-opus-5-5");
+        const { worker, dispatched, fetched, state } = yield* harness({
+          thread: liveThread({}),
+          response: codingResponse([davidToOne]),
+          nowMs: () => nowMs,
+        });
+        yield* worker.sweep();
+        expect(dispatched.map((cmd) => cmd.type)).toEqual([
+          "message.dispatch",
+          "message.dispatch",
+          "run.interrupt",
+        ]);
+
+        // Before the queued move settles, the destination (`claude-1`) is removed from the profile
+        // and the active run fails on a usage limit.
+        nowMs += 31_000;
+        state.thread = liveThread({
+          status: "failed",
+          activityRunStatus: undefined,
+          activeRunId: null,
+          lastErrorClass: "usage_limit",
+          latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 1_000),
+        });
+        state.response = {
+          v: 1,
+          checkedAt: "2026-11-21T18:21:00Z",
+          profiles: [
+            {
+              id: "coding",
+              label: "Coding",
+              entries: [{ selection: david, enabled: true }],
+              next: null,
+              ranked: [
+                { selection: david, state: "exhausted", reason: "Spent", runningThreads: 0 },
+              ],
+            },
+          ],
+          moves: [],
+        };
+        yield* worker.sweep();
+        const after = dispatched.slice(3);
+        expect(after.map((cmd) => cmd.type)).toEqual(["queued-run.cancel", "queued-run.cancel"]);
+        expect(after.some((cmd) => cmd.type === "message.dispatch")).toBe(false);
+
+        // Next sync reports the failed ack for the settled move.
+        nowMs += 31_000;
+        yield* worker.sweep();
+        expect(fetched.at(-1)?.moves).toEqual([
+          {
+            id: davidToOne.id,
+            state: "failed",
+            detail: "the destination cannot take new work",
+          },
+        ]);
+      }),
+  );
 });

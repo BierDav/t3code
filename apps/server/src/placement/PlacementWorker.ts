@@ -7,6 +7,8 @@ import {
   PLACEMENT_COMPACTION_MESSAGE_ID_PREFIX,
   type PlacementSourceConfig,
   type RunId,
+  type ServerProvider,
+  type ServerSettings as ServerSettingsData,
   type ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -466,8 +468,15 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
   // started on its own.
   const settleQueuedMoves = Effect.fnUntraced(function* (
     shellThreads: ReadonlyArray<OrchestrationV2ThreadShell>,
+    settings: ServerSettingsData,
+    nowMs: number,
+    loadedProviders?: ReadonlyArray<ServerProvider>,
   ) {
     if (queuedMoves.size === 0) return;
+    const providers = loadedProviders ?? (yield* registry.getProviders);
+    if (loadedProviders === undefined) {
+      book.sources = yield* usageSources.current;
+    }
     const byId = new Map(shellThreads.map((thread) => [thread.id, thread]));
     for (const [threadId, move] of queuedMoves) {
       const thread = byId.get(threadId);
@@ -512,6 +521,35 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
             ),
           );
       }
+      const profileId = placementProfileOfTags(thread.tags);
+      const decision =
+        profileId === null
+          ? null
+          : decideProfile(book, {
+              profileId,
+              settings,
+              providers,
+              now: nowMs,
+              projectId: thread.projectId,
+            });
+      const target = decision?.ranked.find((entry) => sameEntry(entry.selection, move.to));
+      if (
+        decision === null ||
+        target === undefined ||
+        !placementAcceptsNewWork(target) ||
+        placementLimitedUntil(book, move.to, nowMs) !== null
+      ) {
+        if (move.prismMoveId !== undefined) {
+          const existingIndex = pendingAcks.findIndex((ack) => ack.id === move.prismMoveId);
+          if (existingIndex >= 0) pendingAcks.splice(existingIndex, 1);
+          pendingAcks.push({
+            id: move.prismMoveId,
+            state: "failed",
+            detail: "the destination cannot take new work",
+          });
+        }
+        continue;
+      }
       if (thread.latestRunId !== null) handledFailures.add(`${threadId}:${thread.latestRunId}`);
       const key = `${threadId}:${move.runId}`;
       yield* threads
@@ -520,6 +558,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
           commandId: CommandId.make(`placement-move-held:${key}`),
           messageId: MessageId.make(`placement-move-held:${key}`),
           threadId,
+          ...(thread.latestRunId === null ? {} : { expectedLatestRunId: thread.latestRunId }),
           modelSelection: move.to,
           text: continuationText(move.from, move.to, move.reason),
           attachments: [],
@@ -601,7 +640,6 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
       yield* SubscriptionRef.set(book.prismConnection, null);
     }
     const shell = yield* projections.getShellSnapshot({ location: "active" });
-    yield* settleQueuedMoves(shell.threads);
     // Share provider rejections across all profile paths before a slow Prism request.
     for (const thread of shell.threads) {
       if (waitingForCapacity.get(thread.id) !== thread.latestRunId) {
@@ -619,13 +657,19 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
     // Prism pushed a changed answer: act on it now, without asking again.
     let pushed: PrismSyncResponse | null = null;
     if (trigger?.kind === "pushed") {
-      if (!prismEnabled) return;
+      if (!prismEnabled) {
+        yield* settleQueuedMoves(shell.threads, settings, nowMs);
+        return;
+      }
       pushed = yield* decodePrismStreamResponse(trigger.response).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("placement.prism-push-invalid", { cause }).pipe(Effect.as(null)),
         ),
       );
-      if (pushed === null) return;
+      if (pushed === null) {
+        yield* settleQueuedMoves(shell.threads, settings, nowMs);
+        return;
+      }
     }
 
     // Over the stream a report costs Prism next to nothing, so every change to the profile
@@ -648,8 +692,10 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
       !dueByConnect &&
       !dueByDisconnect &&
       !dueByChange
-    )
+    ) {
+      yield* settleQueuedMoves(shell.threads, settings, nowMs);
       return;
+    }
     if (pushed === null) {
       if (dueByInterval || dueByConnect || dueByDisconnect) lastSweepMs = nowMs;
       lastProfileFingerprint = fingerprint;
@@ -688,8 +734,10 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
         !dueByConnect &&
         !dueByPrismEvent &&
         Equal.equals(report, lastReport)
-      )
+      ) {
+        yield* settleQueuedMoves(shell.threads, settings, nowMs, providers);
         return;
+      }
       const overHttp = syncWithPrism({
         source,
         body,
@@ -760,6 +808,10 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
         activeSettings = updated;
       }
     }
+
+    // Settle any queued moves after fresh Prism rankings and settings are applied so held
+    // continuations validate their saved destination against current profile membership.
+    yield* settleQueuedMoves(shell.threads, activeSettings, nowMs, providers);
 
     // Load: every live run counts against its account, whatever started it.
     book.running.clear();
