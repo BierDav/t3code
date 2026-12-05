@@ -11,6 +11,8 @@ import type { MigrationThreadShell } from "./autoPlacementMigration.logic";
 import {
   type AutoPlacementMigrationDeps,
   createAutoPlacementMigration,
+  type DrainState,
+  type StartResult,
 } from "./autoPlacementMigration.queue";
 
 const SOURCE = EnvironmentId.make("env-source");
@@ -18,8 +20,6 @@ const TARGET = EnvironmentId.make("env-target");
 const OTHER = EnvironmentId.make("env-other");
 const THREAD = ThreadId.make("thread-1");
 const KEY = `${SOURCE}:${THREAD}`;
-
-type Result<A> = { ok: true; value: A } | { ok: false; message: string | null };
 
 function deferred<A>() {
   let resolve!: (value: A) => void;
@@ -51,6 +51,8 @@ function harness(
   options: {
     readonly weights?: Record<string, number>;
     readonly targets?: ReadonlyArray<ThreadHandoffOption>;
+    /** What this browser saved before the page (re)loaded. */
+    readonly drain?: DrainState;
   } = {},
 ) {
   const state = {
@@ -73,17 +75,25 @@ function harness(
     canRun: (_option: ThreadHandoffOption) => true,
     resourcesGate: null as Promise<void> | null,
     resourcesRead: deferred<void>(),
-    startResults: [] as Array<Result<void>>,
+    startResults: [] as Array<StartResult>,
+    /** Runs while the server handles a start, as a turn beginning then would. */
+    onStart: null as (() => void) | null,
+    /** The thread shell has reached this client. */
+    visible: true,
+    drain: options.drain ?? ({ threads: [], machines: [] } as DrainState),
   };
   const starts: Array<{ ref: ScopedThreadRef; target: EnvironmentId }> = [];
   const summaries: Array<{ moving: number; waiting: number; stranded: number }> = [];
+  const stays: Array<{ ref: ScopedThreadRef; kind: string }> = [];
   const timers: Array<{ run: () => void; at: number }> = [];
   const deps: AutoPlacementMigrationDeps<MigrationThreadShell> = {
     threadKey: (ref) => `${ref.environmentId}:${ref.threadId}`,
     threadRef: (thread) => ({ environmentId: thread.environmentId, threadId: thread.id }),
-    readThreads: () => [state.thread],
+    readThreads: () => (state.visible ? [state.thread] : []),
     readThread: (ref) =>
-      ref.environmentId === state.thread.environmentId && ref.threadId === state.thread.id
+      state.visible &&
+      ref.environmentId === state.thread.environmentId &&
+      ref.threadId === state.thread.id
         ? state.thread
         : null,
     readSettings: () => ({
@@ -125,10 +135,15 @@ function harness(
     },
     startMove: async (ref, target) => {
       starts.push({ ref, target: target.environmentId });
-      return state.startResults.shift() ?? { ok: true, value: undefined };
+      state.onStart?.();
+      return state.startResults.shift() ?? { ok: true };
+    },
+    loadDrain: () => state.drain,
+    saveDrain: (drain) => {
+      state.drain = drain;
     },
     reportMoving: () => {},
-    reportStays: () => {},
+    reportStays: (ref, outcome) => stays.push({ ref, kind: outcome.kind }),
     reportSummary: (_source, summary) => summaries.push(summary),
     now: () => state.now,
     setTimer: (run, delayMs) => {
@@ -148,7 +163,9 @@ function harness(
       timer.run();
     }
   };
-  return { state, starts, summaries, migration, advance };
+  /** A new page on the same browser: the saved drain comes back, the queue in memory does not. */
+  const reload = () => createAutoPlacementMigration(deps);
+  return { state, starts, summaries, stays, migration, advance, reload };
 }
 
 describe("turning Auto off for a machine", () => {
@@ -224,14 +241,18 @@ describe("threads waiting to move", () => {
   });
 
   it("keeps a thread queued when the server refuses because a turn started, and retries when idle", async () => {
-    const { state, starts, migration } = harness();
+    const { state, starts, summaries, stays, migration } = harness();
     state.startResults.push({
       ok: false,
       message: "The thread is running a turn. Stop it, then move it.",
+      refusal: "busy",
     });
     await migration.setMachineWeight(SOURCE, 0);
     expect(starts).toHaveLength(1);
     expect(migration.pendingKeys()).toEqual([KEY]);
+    // It waits for the turn, which is no failure: nothing says the thread stays.
+    expect(stays).toEqual([]);
+    expect(summaries).toEqual([expect.objectContaining({ waiting: 1, failures: [] })]);
 
     // The turn that made the server refuse is running.
     state.thread = { ...state.thread, runtime: runningRuntime() };
@@ -266,29 +287,51 @@ describe("threads waiting to move", () => {
   });
 
   it("picks up waiting threads after a reload", async () => {
-    // A new page: settings already say Manual only, and nothing was queued in this session.
-    const { state, starts, migration } = harness({ weights: { [SOURCE]: 0 } });
-    state.hydrated = false;
-    migration.reconcile();
-    await flush();
-    expect(starts).toEqual([]);
-
-    state.hydrated = true;
+    const { state, starts, migration, reload } = harness();
     state.thread = { ...state.thread, runtime: runningRuntime() };
-    migration.reconcile();
-    await flush();
-    expect(migration.pendingKeys()).toEqual([KEY]);
+    await migration.setMachineWeight(SOURCE, 0);
+    expect(state.drain.threads).toEqual([{ environmentId: SOURCE, threadId: THREAD }]);
 
+    // A new page: settings load later, and the thread shell arrives after them.
+    state.hydrated = false;
+    state.visible = false;
+    const reloaded = reload();
+    reloaded.reconcile();
+    expect(reloaded.pendingKeys()).toEqual([KEY]);
+    state.hydrated = true;
+    reloaded.reconcile();
+    await flush();
+    expect(reloaded.pendingKeys()).toEqual([KEY]);
+
+    state.visible = true;
     state.thread = { ...state.thread, runtime: idleRuntime() };
-    migration.reconcile();
+    reloaded.reconcile();
     await flush();
     expect(starts.map((start) => start.target)).toEqual([TARGET]);
+    expect(reloaded.pendingKeys()).toEqual([]);
+  });
+
+  it("forgets a saved thread its machine never shows again", async () => {
+    const { state, starts, advance, reload } = harness({
+      weights: { [SOURCE]: 0 },
+      drain: { threads: [{ environmentId: SOURCE, threadId: THREAD }], machines: [] },
+    });
+    state.visible = false;
+    const reloaded = reload();
+    reloaded.reconcile();
+    advance(10_000);
+    expect(reloaded.pendingKeys()).toEqual([KEY]);
+    advance(30_000);
+    await flush();
+    expect(reloaded.pendingKeys()).toEqual([]);
+    expect(state.drain).toEqual({ threads: [], machines: [] });
+    expect(starts).toEqual([]);
   });
 
   it("forgets a waiting thread when Auto comes back on for its machine", async () => {
-    const { state, starts, migration } = harness({ weights: { [SOURCE]: 0 } });
+    const { state, starts, migration } = harness();
     state.thread = { ...state.thread, runtime: runningRuntime() };
-    migration.reconcile();
+    await migration.setMachineWeight(SOURCE, 0);
     expect(migration.pendingKeys()).toEqual([KEY]);
     await migration.setMachineWeight(SOURCE, 50);
     state.thread = { ...state.thread, runtime: idleRuntime() };
@@ -296,5 +339,91 @@ describe("threads waiting to move", () => {
     await flush();
     expect(starts).toEqual([]);
     expect(migration.pendingKeys()).toEqual([]);
+    expect(state.drain).toEqual({ threads: [], machines: [] });
+  });
+});
+
+describe("moves this client did not start", () => {
+  it("leaves Auto threads on a Manual-only machine this client never drained", async () => {
+    // Another device's settings, or this one's from before: SOURCE is Manual only, but nobody
+    // turned it off here, so the thread may have been moved there on purpose.
+    const { starts, migration } = harness({ weights: { [SOURCE]: 0 } });
+    migration.reconcile();
+    await flush();
+    expect(starts).toEqual([]);
+    expect(migration.pendingKeys()).toEqual([]);
+  });
+
+  it("does not pass a thread back and forth between two clients with opposite settings", async () => {
+    // Client A turns SOURCE off and moves the thread to TARGET.
+    const a = harness({ targets: [option(TARGET)] });
+    await a.migration.setMachineWeight(SOURCE, 0);
+    expect(a.starts.map((start) => start.target)).toEqual([TARGET]);
+
+    // The thread lands on TARGET. Client B has TARGET Manual only and SOURCE in Auto, but it
+    // never turned TARGET off, so it leaves the thread there.
+    const b = harness({ weights: { [TARGET]: 0 }, targets: [option(SOURCE)] });
+    b.state.thread = { ...b.state.thread, environmentId: TARGET };
+    b.migration.reconcile();
+    await flush();
+    expect(b.starts).toEqual([]);
+    expect(b.migration.pendingKeys()).toEqual([]);
+  });
+
+  it("picks up an Auto thread its machine shows soon after it was turned Manual only", async () => {
+    // The machine was offline when it was turned off, so its threads were not known yet.
+    const { state, starts, migration, advance } = harness();
+    state.visible = false;
+    state.connected.delete(SOURCE);
+    await migration.setMachineWeight(SOURCE, 0);
+    expect(state.drain.machines).toEqual([SOURCE]);
+
+    state.connected.add(SOURCE);
+    migration.reconcile();
+    state.visible = true;
+    advance(5_000);
+    migration.reconcile();
+    await flush();
+    expect(starts.map((start) => start.target)).toEqual([TARGET]);
+    state.thread = {
+      ...state.thread,
+      handoff: { state: "departing" } as MigrationThreadShell["handoff"],
+    };
+
+    // Once the machine has been connected a while, the drain stops looking for threads.
+    advance(30_000);
+    await flush();
+    expect(state.drain).toEqual({ threads: [], machines: [] });
+  });
+
+  it("treats a move already under way, as from another tab, as moving", async () => {
+    const { state, starts, summaries, stays, migration } = harness();
+    state.startResults.push({
+      ok: false,
+      message: "This thread's move is already departing.",
+      refusal: "moving",
+    });
+    await migration.setMachineWeight(SOURCE, 0);
+    expect(starts).toHaveLength(1);
+    expect(stays).toEqual([]);
+    expect(summaries).toEqual([expect.objectContaining({ moving: 1, failures: [] })]);
+    expect(migration.pendingKeys()).toEqual([]);
+    // The shell still reads as movable until it shows the move; that asks for no second one.
+    migration.reconcile();
+    await flush();
+    expect(starts).toHaveLength(1);
+  });
+
+  it("reads an older server's refusal from the thread when it shows a turn", async () => {
+    const { state, starts, stays, migration } = harness();
+    state.startResults.push({ ok: false, message: "The thread is running a turn." });
+    // The turn shows on the thread by the time the refusal comes back.
+    state.onStart = () => {
+      state.thread = { ...state.thread, runtime: runningRuntime() };
+    };
+    await migration.setMachineWeight(SOURCE, 0);
+    expect(starts).toHaveLength(1);
+    expect(stays).toEqual([]);
+    expect(migration.pendingKeys()).toEqual([KEY]);
   });
 });

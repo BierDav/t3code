@@ -732,6 +732,7 @@ const make = Effect.gen(function* () {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: `This thread's move is already ${current}.`,
+          refusal: "moving",
         });
       }
       const request =
@@ -790,6 +791,7 @@ const make = Effect.gen(function* () {
             return yield* new ThreadHandoffError({
               reason: "refused",
               message: "The thread is running a turn. Stop it, then move it.",
+              refusal: "busy",
             });
           }
           const pending: OrchestrationV2ThreadHandoff = {
@@ -815,6 +817,7 @@ const make = Effect.gen(function* () {
           return yield* new ThreadHandoffError({
             reason: "refused",
             message: SUBAGENTS_STILL_WORK,
+            refusal: "busy",
           });
         }
         const moving: OrchestrationV2ThreadHandoff = {

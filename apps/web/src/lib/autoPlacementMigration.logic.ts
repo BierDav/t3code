@@ -146,6 +146,7 @@ export function eligibleMigrationTargets(
   return options.filter(
     (option) =>
       option.reason === null &&
+      option.projectSelectionRequired !== true &&
       option.environmentId !== input.sourceEnvironmentId &&
       input.isConnected(option.environmentId) &&
       isAvailableForAuto(input.weights, option.environmentId) &&
