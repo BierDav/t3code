@@ -558,7 +558,12 @@ it.live.each([0, 2])(
             reason: null,
           },
         ]);
-        const start = a.handoff.start({ threadId, environmentId: box.environmentId });
+        // Auto machine selection moves it, as when Auto is turned off for the laptop.
+        const start = a.handoff.start({
+          threadId,
+          environmentId: box.environmentId,
+          autoPlaced: true,
+        });
         if (lost > 0) {
           yield* Effect.flip(start);
           const before = yield* a.orchestrator.getThreadProjection(threadId);
@@ -625,7 +630,8 @@ it.live("a thread on a branch ending in a nonbreaking space lands on that branch
       const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns);
       const a = yield* makeLaptop(laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
-      yield* seedThread(a, laptopRepo);
+      // Auto placed it on the laptop, but the user moves it.
+      yield* seedThread(a, laptopRepo, { autoPlaced: true });
       const branch = "topic\u00a0";
       yield* git(laptopRepo, ["checkout", "--quiet", "-b", branch]);
 
@@ -635,7 +641,7 @@ it.live("a thread on a branch ending in a nonbreaking space lands on that branch
 
       const there = yield* idle(b.orchestrator, moved.threadId);
       expect(there.thread.branch).toBe(branch);
-      // The user picked the laptop, so the thread stays pinned where it lands.
+      // The user picked the box, so the thread lands pinned there.
       expect(there.thread.autoPlaced).toBeUndefined();
       expect(yield* git(there.thread.worktreePath!, ["symbolic-ref", "--short", "HEAD"])).toBe(
         `${branch}\n`,

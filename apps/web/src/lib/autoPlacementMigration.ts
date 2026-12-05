@@ -5,45 +5,46 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  HostResourcesSnapshot,
-  ScopedThreadRef,
-  ThreadHandoffOption,
+import {
+  type EnvironmentId,
+  type HostResourcesSnapshot,
+  resolveProjectProviderInstanceEnabled,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { msg, part, plural } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
-import { getClientSettings } from "../hooks/useSettings";
+import {
+  getClientSettings,
+  isClientSettingsHydrated,
+  saveClientSettingsPatch,
+  subscribeClientSettings,
+  subscribeClientSettingsHydration,
+  updateClientSettings,
+} from "../hooks/useSettings";
 import { m } from "../i18n/messages";
-import { appAtomRegistry } from "../rpc/atomRegistry";
-import { readThreadShell, readThreadShells, subscribeThreadShells } from "../state/entities";
-import { readEnvironment } from "../state/environments";
+import { appAtomRegistry, subscribeAtomChanges } from "../rpc/atomRegistry";
+import { readThreadShell, readThreadShells } from "../state/entities";
+import { readEnvironment, readEnvironmentProviders } from "../state/environments";
+import { environmentPresentations } from "../state/presentation";
 import { serverEnvironment } from "../state/server";
 import { threadHandoffEnvironment } from "../state/threadHandoff";
+import { environmentThreadShells } from "../state/threads";
+import { machineCanRunThread } from "./autoPlacementMigration.logic";
 import {
-  eligibleMigrationTargets,
-  isAvailableForAuto,
-  pickMigrationTarget,
-  selectAutoPlacedThreadsToMigrate,
-  threadIsBusyForMigration,
-} from "./autoPlacementMigration.logic";
-
-type MoveOutcome =
-  | { readonly kind: "moving"; readonly target: ThreadHandoffOption }
-  | { readonly kind: "no-target" }
-  | { readonly kind: "failed"; readonly message: string | null };
-
-/** Threads waiting for their turn to end before they leave the machine Auto was turned off for. */
-const waiting = new Map<string, ScopedThreadRef>();
-const inProgress = new Set<string>();
-let stopWatching: (() => void) | null = null;
+  createAutoPlacementMigration,
+  type MigrationSummary,
+} from "./autoPlacementMigration.queue";
 
 const isConnected = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.connection.phase === "connected";
 
 const machineLabel = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.label ?? environmentId;
+
+const threadLabel = (ref: ScopedThreadRef) => readThreadShell(ref)?.title || ref.threadId;
+
+const failureMessage = (error: unknown) => (error instanceof Error ? error.message : null);
 
 async function readHostResources(
   environmentIds: ReadonlyArray<EnvironmentId>,
@@ -67,147 +68,27 @@ async function readHostResources(
   return new Map(samples);
 }
 
-async function moveThread(ref: ScopedThreadRef): Promise<MoveOutcome> {
-  const listed = await executeAtomQuery(
-    appAtomRegistry,
-    threadHandoffEnvironment.options({
-      environmentId: ref.environmentId,
-      input: { threadId: ref.threadId },
-    }),
-    { refresh: true, reportFailure: false, signal: AbortSignal.timeout(20_000) },
-  );
-  if (listed._tag === "Failure") {
-    const error = squashAtomCommandFailure(listed);
-    return { kind: "failed", message: error instanceof Error ? error.message : null };
-  }
-  const { loadBalancingWeights: weights } = getClientSettings();
-  const filter = { sourceEnvironmentId: ref.environmentId, weights, isConnected };
-  const candidates = eligibleMigrationTargets(listed.value.options, filter);
-  if (candidates.length === 0) return { kind: "no-target" };
-  const resources = await readHostResources(candidates.map((option) => option.environmentId));
-  const target = pickMigrationTarget(candidates, { ...filter, resources, now: Date.now() });
-  if (target === null) return { kind: "no-target" };
-
-  // The server carries the thread's Auto mark to the thread the move creates there.
-  const started = await runAtomCommand(
-    appAtomRegistry,
-    threadHandoffEnvironment.start,
-    {
-      environmentId: ref.environmentId,
-      input: { threadId: ref.threadId, environmentId: target.environmentId },
-    },
-    { reportFailure: false },
-  );
-  if (started._tag === "Failure") {
-    if (isAtomCommandInterrupted(started)) return { kind: "failed", message: null };
-    const error = squashAtomCommandFailure(started);
-    return { kind: "failed", message: error instanceof Error ? error.message : null };
-  }
-  return { kind: "moving", target };
-}
-
-function threadLabel(ref: ScopedThreadRef): string {
-  return readThreadShell(ref)?.title || ref.threadId;
-}
-
-function reportQueuedOutcome(ref: ScopedThreadRef, outcome: MoveOutcome) {
-  const thread = threadLabel(ref);
-  const machine = machineLabel(ref.environmentId);
-  if (outcome.kind === "moving") {
-    toastManager.add({
-      type: "success",
-      title: m(msg`Moving ${{ thread }} to ${{ target: outcome.target.label }}`),
-      timeout: 5_000,
-    });
-    return;
-  }
-  toastManager.add(
-    stackedThreadToast({
-      type: outcome.kind === "no-target" ? "warning" : "error",
-      title: m(msg`${{ thread }} stays on ${{ machine }}`),
-      description:
-        outcome.kind === "no-target"
-          ? m(msg("No other machine available for Auto can take it."))
-          : (outcome.message ?? undefined),
-    }),
-  );
-}
-
-/** Moves a waiting thread once its turn ends, unless Auto came back on for its machine. */
-function processWaiting() {
-  for (const [key, ref] of waiting) {
-    if (inProgress.has(key)) continue;
-    const thread = readThreadShell(ref);
-    if (
-      thread === null ||
-      thread.deletedAt !== null ||
-      thread.autoPlaced !== true ||
-      isAvailableForAuto(getClientSettings().loadBalancingWeights, ref.environmentId)
-    ) {
-      waiting.delete(key);
-      continue;
-    }
-    if (threadIsBusyForMigration(thread)) continue;
-    waiting.delete(key);
-    inProgress.add(key);
-    void moveThread(ref)
-      .then((outcome) => reportQueuedOutcome(ref, outcome))
-      .finally(() => {
-        inProgress.delete(key);
-        stopWatchingWhenIdle();
-      });
-  }
-}
-
-function ensureWatching() {
-  if (stopWatching !== null) return;
-  stopWatching = subscribeThreadShells(() => {
-    processWaiting();
-    stopWatchingWhenIdle();
+/** Saves one machine's weight; a failed save puts the switch back, so it moves nothing later. */
+async function saveWeight(environmentId: EnvironmentId, weight: number): Promise<boolean> {
+  const previous = getClientSettings().loadBalancingWeights[environmentId];
+  const saved = await saveClientSettingsPatch({
+    loadBalancingWeights: { ...getClientSettings().loadBalancingWeights, [environmentId]: weight },
   });
-}
-
-function stopWatchingWhenIdle() {
-  if (waiting.size > 0 || inProgress.size > 0) return;
-  stopWatching?.();
-  stopWatching = null;
-}
-
-/**
- * Turning Auto off for a machine moves every thread Auto machine selection put there to the
- * best other machine still in Auto, over T3's built-in thread move. Threads the user pinned to
- * that machine stay. A thread mid-turn moves once the turn ends, so no running turn is cut off.
- */
-export async function migrateAutoPlacedThreads(sourceEnvironmentId: EnvironmentId): Promise<void> {
-  const { idle, busy } = selectAutoPlacedThreadsToMigrate(readThreadShells(), sourceEnvironmentId);
-  if (idle.length === 0 && busy.length === 0) return;
-
-  for (const thread of busy) {
-    const ref = scopeThreadRef(thread.environmentId, thread.id);
-    waiting.set(scopedThreadKey(ref), ref);
+  if (!saved) {
+    const current = getClientSettings().loadBalancingWeights;
+    if (current[environmentId] === weight) {
+      const { [environmentId]: _failed, ...others } = current;
+      void updateClientSettings({
+        loadBalancingWeights:
+          previous === undefined ? others : { ...others, [environmentId]: previous },
+      });
+    }
   }
-  if (busy.length > 0) ensureWatching();
+  return saved;
+}
 
-  const refs = idle
-    .map((thread) => scopeThreadRef(thread.environmentId, thread.id))
-    .filter((ref) => !inProgress.has(scopedThreadKey(ref)));
-  for (const ref of refs) inProgress.add(scopedThreadKey(ref));
-  const outcomes = await Promise.all(
-    refs.map((ref) =>
-      moveThread(ref).finally(() => {
-        inProgress.delete(scopedThreadKey(ref));
-      }),
-    ),
-  );
-  stopWatchingWhenIdle();
-  // Turns that ended while the idle threads were moving.
-  processWaiting();
-
-  const moving = outcomes.filter((outcome) => outcome.kind === "moving").length;
-  const stranded = outcomes.filter((outcome) => outcome.kind === "no-target").length;
-  const failures = outcomes.flatMap((outcome) =>
-    outcome.kind === "failed" ? [outcome.message] : [],
-  );
+function reportSummary(sourceEnvironmentId: EnvironmentId, summary: MigrationSummary) {
+  const { moving, waiting, stranded, failures } = summary;
   const lines: string[] = [];
   if (moving > 0) {
     lines.push(
@@ -222,14 +103,14 @@ export async function migrateAutoPlacedThreads(sourceEnvironmentId: EnvironmentI
       ),
     );
   }
-  if (busy.length > 0) {
+  if (waiting > 0) {
     lines.push(
       m(
         msg`${plural(
-          { count: busy.length },
+          { count: waiting },
           {
-            one: part`${{ count: busy.length }} thread moves once its turn ends.`,
-            other: part`${{ count: busy.length }} threads move once their turns end.`,
+            one: part`${{ count: waiting }} thread moves once its turn ends.`,
+            other: part`${{ count: waiting }} threads move once their turns end.`,
           },
         )}`,
       ),
@@ -262,6 +143,7 @@ export async function migrateAutoPlacedThreads(sourceEnvironmentId: EnvironmentI
       ...failures.filter((message): message is string => message !== null),
     );
   }
+  if (lines.length === 0) return;
   toastManager.add(
     stackedThreadToast({
       type: stranded > 0 || failures.length > 0 ? "warning" : "success",
@@ -269,4 +151,137 @@ export async function migrateAutoPlacedThreads(sourceEnvironmentId: EnvironmentI
       description: lines.join("\n"),
     }),
   );
+}
+
+const migration = createAutoPlacementMigration({
+  threadKey: scopedThreadKey,
+  threadRef: (thread) => scopeThreadRef(thread.environmentId, thread.id),
+  readThreads: readThreadShells,
+  readThread: readThreadShell,
+  readSettings: () => {
+    const settings = getClientSettings();
+    return {
+      hydrated: isClientSettingsHydrated(),
+      loadBalancingEnabled: settings.loadBalancingEnabled,
+      weights: settings.loadBalancingWeights,
+    };
+  },
+  saveWeight,
+  isConnected,
+  listTargets: async (ref) => {
+    const listed = await executeAtomQuery(
+      appAtomRegistry,
+      threadHandoffEnvironment.options({
+        environmentId: ref.environmentId,
+        input: { threadId: ref.threadId },
+      }),
+      { refresh: true, reportFailure: false, signal: AbortSignal.timeout(20_000) },
+    );
+    return listed._tag === "Success"
+      ? { ok: true, value: listed.value.options }
+      : { ok: false, message: failureMessage(squashAtomCommandFailure(listed)) };
+  },
+  // The moved thread keeps its model selection, so the target needs that provider instance.
+  canRunThread: (thread, option) => {
+    const instanceId = thread.modelSelection.instanceId;
+    const driver =
+      readEnvironmentProviders(thread.environmentId)?.find(
+        (provider) => provider.instanceId === instanceId,
+      )?.driver ?? null;
+    const targetSettings = readEnvironment(option.environmentId)?.serverConfig?.settings;
+    return machineCanRunThread(
+      readEnvironmentProviders(option.environmentId),
+      { instanceId, driver },
+      (provider) =>
+        targetSettings
+          ? resolveProjectProviderInstanceEnabled(
+              targetSettings,
+              option.projectId,
+              provider.instanceId,
+            )
+          : provider.enabled,
+    );
+  },
+  readResources: readHostResources,
+  startMove: async (ref, target) => {
+    const started = await runAtomCommand(
+      appAtomRegistry,
+      threadHandoffEnvironment.start,
+      {
+        environmentId: ref.environmentId,
+        // The server carries the thread's Auto mark to the thread the move creates there.
+        input: { threadId: ref.threadId, environmentId: target.environmentId, autoPlaced: true },
+      },
+      { reportFailure: false },
+    );
+    if (started._tag === "Success") return { ok: true, value: undefined };
+    return {
+      ok: false,
+      message: isAtomCommandInterrupted(started)
+        ? null
+        : failureMessage(squashAtomCommandFailure(started)),
+    };
+  },
+  reportMoving: (ref, target) => {
+    toastManager.add({
+      type: "success",
+      title: m(msg`Moving ${{ thread: threadLabel(ref) }} to ${{ target: target.label }}`),
+      timeout: 5_000,
+    });
+  },
+  reportStays: (ref, outcome) => {
+    toastManager.add(
+      stackedThreadToast({
+        type: outcome.kind === "no-target" ? "warning" : "error",
+        title: m(
+          msg`${{ thread: threadLabel(ref) }} stays on ${{ machine: machineLabel(ref.environmentId) }}`,
+        ),
+        description:
+          outcome.kind === "no-target"
+            ? m(msg("No other machine available for Auto can take it."))
+            : (outcome.message ?? undefined),
+      }),
+    );
+  },
+  reportSummary,
+  now: Date.now,
+  setTimer: (run, delayMs) => {
+    const timer = setTimeout(run, delayMs);
+    return () => clearTimeout(timer);
+  },
+});
+
+/**
+ * Sets a machine's Auto weight from settings. Turning Auto off for a machine moves every thread
+ * Auto machine selection put there to the best other machine still in Auto, once the change is
+ * saved. Threads the user pinned there stay; a thread mid-turn moves once the turn ends.
+ */
+export function setMachineAutoWeight(environmentId: EnvironmentId, weight: number): Promise<void> {
+  return migration.setMachineWeight(environmentId, weight);
+}
+
+/**
+ * Keeps moving Auto threads off Manual-only machines for the life of the app, so threads still
+ * waiting when the page reloads or a machine reconnects move once they can.
+ */
+export function startAutoPlacementMigration(): () => void {
+  let scheduled = false;
+  const schedule = () => {
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      migration.reconcile();
+    });
+  };
+  const unsubscribes = [
+    subscribeAtomChanges(environmentThreadShells.threadShellsAtom, schedule),
+    subscribeAtomChanges(environmentPresentations.presentationsAtom, schedule),
+    subscribeClientSettings(schedule),
+    subscribeClientSettingsHydration(schedule),
+  ];
+  schedule();
+  return () => {
+    for (const unsubscribe of unsubscribes) unsubscribe();
+  };
 }

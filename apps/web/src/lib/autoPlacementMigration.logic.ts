@@ -5,10 +5,20 @@ import {
   threadRuntimeIsActive,
 } from "@t3tools/client-runtime/state/models";
 
-import type { EnvironmentId, HostResourcesSnapshot, ThreadHandoffOption } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  HostResourcesSnapshot,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerProvider,
+  ThreadHandoffOption,
+} from "@t3tools/contracts";
 
 /** The weight a machine has before anyone sets one: Normal. */
 const DEFAULT_LOAD_BALANCING_WEIGHT = 50;
+
+/** Mirrors the freshness window in chooseLoadBalancedEnvironment. */
+const RESOURCE_SAMPLE_MAX_AGE_MS = 15_000;
 
 function loadBalancingWeight(
   weights: Readonly<Record<string, number>>,
@@ -46,6 +56,26 @@ export function threadIsBusyForMigration(thread: MigrationThreadShell): boolean 
   );
 }
 
+function threadCanMigrate(thread: MigrationThreadShell): boolean {
+  return (
+    thread.deletedAt === null &&
+    thread.archivedAt === null &&
+    threadCanStartHandoff(thread.handoff) &&
+    thread.autoPlaced === true
+  );
+}
+
+/**
+ * Whether Auto machine selection should move `thread` off its machine: Auto put it there, the
+ * machine is now Manual only, and no move is under way. Threads the user pinned stay.
+ */
+export function threadMustLeaveItsMachine(
+  thread: MigrationThreadShell,
+  weights: Readonly<Record<string, number>>,
+): boolean {
+  return threadCanMigrate(thread) && !isAvailableForAuto(weights, thread.environmentId);
+}
+
 /**
  * Threads on `sourceEnvironmentId` that Auto machine selection put there and that can still
  * move. Threads the user pinned to that machine are not `autoPlaced`, so they stay.
@@ -58,57 +88,108 @@ export function selectAutoPlacedThreadsToMigrate<Thread extends MigrationThreadS
   const idle: Thread[] = [];
   const busy: Thread[] = [];
   for (const thread of threads) {
-    if (
-      thread.environmentId !== sourceEnvironmentId ||
-      thread.deletedAt !== null ||
-      thread.archivedAt !== null ||
-      !threadCanStartHandoff(thread.handoff) ||
-      thread.autoPlaced !== true
-    ) {
-      continue;
-    }
+    if (thread.environmentId !== sourceEnvironmentId || !threadCanMigrate(thread)) continue;
     (threadIsBusyForMigration(thread) ? busy : idle).push(thread);
   }
   return { idle, busy };
 }
 
+export type MigrationProvider = Pick<
+  ServerProvider,
+  "instanceId" | "driver" | "enabled" | "installed" | "status" | "availability"
+> & { readonly auth: Pick<ServerProvider["auth"], "status"> };
+
+/**
+ * Whether a machine can run a moved thread. The thread lands with its model selection, so the
+ * machine needs that provider instance, of the same driver when the source names one, usable
+ * the way Auto machine selection requires for a new thread.
+ */
+export function machineCanRunThread(
+  providers: ReadonlyArray<MigrationProvider> | undefined,
+  required: {
+    readonly instanceId: ProviderInstanceId;
+    readonly driver: ProviderDriverKind | null;
+  },
+  enabledForProject: (provider: MigrationProvider) => boolean,
+): boolean {
+  return (
+    providers?.some(
+      (provider) =>
+        provider.instanceId === required.instanceId &&
+        (required.driver === null || provider.driver === required.driver) &&
+        enabledForProject(provider) &&
+        provider.installed &&
+        provider.status !== "error" &&
+        provider.auth.status !== "unauthenticated" &&
+        provider.availability !== "unavailable",
+    ) ?? false
+  );
+}
+
+interface MigrationTargetFilter {
+  readonly sourceEnvironmentId: EnvironmentId;
+  readonly weights: Readonly<Record<string, number>>;
+  readonly isConnected: (environmentId: EnvironmentId) => boolean;
+  /** The machine has the provider the thread runs on; see {@link machineCanRunThread}. */
+  readonly canRunThread: (option: ThreadHandoffOption) => boolean;
+}
+
 /**
  * Linked machines a thread can move to: the source machine's handoff options that can take
- * it without a project choice, minus machines that are offline or set to Manual only.
+ * it without a project choice, minus machines that are offline, set to Manual only, or lack
+ * the thread's provider.
  */
 export function eligibleMigrationTargets(
   options: ReadonlyArray<ThreadHandoffOption>,
-  input: {
-    readonly sourceEnvironmentId: EnvironmentId;
-    readonly weights: Readonly<Record<string, number>>;
-    readonly isConnected: (environmentId: EnvironmentId) => boolean;
-  },
+  input: MigrationTargetFilter,
 ): ThreadHandoffOption[] {
   return options.filter(
     (option) =>
       option.reason === null &&
       option.environmentId !== input.sourceEnvironmentId &&
       input.isConnected(option.environmentId) &&
-      isAvailableForAuto(input.weights, option.environmentId),
+      isAvailableForAuto(input.weights, option.environmentId) &&
+      input.canRunThread(option),
   );
 }
 
+type ResourceSample = {
+  readonly resources: HostResourcesSnapshot | null;
+  readonly receivedAt?: number;
+};
+
+function hasFreshSample(sample: ResourceSample | undefined, now: number): boolean {
+  if (sample?.resources == null) return false;
+  const sampledAt = sample.receivedAt ?? sample.resources.sampledAt;
+  return now - sampledAt <= RESOURCE_SAMPLE_MAX_AGE_MS && sampledAt <= now + 5_000;
+}
+
+function highestPreference(
+  options: ReadonlyArray<ThreadHandoffOption>,
+  weights: Readonly<Record<string, number>>,
+): ThreadHandoffOption | null {
+  let best: ThreadHandoffOption | null = null;
+  for (const option of options) {
+    if (
+      best === null ||
+      loadBalancingWeight(weights, option.environmentId) >
+        loadBalancingWeight(weights, best.environmentId)
+    ) {
+      best = option;
+    }
+  }
+  return best;
+}
+
 /**
- * The machine a migrating thread moves to, chosen the way Auto machine selection picks one for
- * a new thread: free CPU and memory weighted by each machine's preference. When no eligible
- * machine has a fresh resource sample, the highest preference wins, so the thread still leaves
- * a machine the user took out of Auto.
+ * Picks a migrating thread's machine as Auto does for a new thread: free CPU and memory weighted
+ * by preference. Failing that, the highest preference wins among machines with no fresh sample,
+ * then among saturated ones: the user took the source out of Auto, so the thread still leaves.
  */
 export function pickMigrationTarget(
   options: ReadonlyArray<ThreadHandoffOption>,
-  input: {
-    readonly sourceEnvironmentId: EnvironmentId;
-    readonly weights: Readonly<Record<string, number>>;
-    readonly isConnected: (environmentId: EnvironmentId) => boolean;
-    readonly resources: ReadonlyMap<
-      EnvironmentId,
-      { readonly resources: HostResourcesSnapshot | null; readonly receivedAt?: number }
-    >;
+  input: MigrationTargetFilter & {
+    readonly resources: ReadonlyMap<EnvironmentId, ResourceSample>;
     readonly now: number;
   },
 ): ThreadHandoffOption | null {
@@ -129,15 +210,8 @@ export function pickMigrationTarget(
   if (balanced !== null) {
     return eligible.find((option) => option.environmentId === balanced) ?? null;
   }
-  let best: ThreadHandoffOption | null = null;
-  for (const option of eligible) {
-    if (
-      best === null ||
-      loadBalancingWeight(input.weights, option.environmentId) >
-        loadBalancingWeight(input.weights, best.environmentId)
-    ) {
-      best = option;
-    }
-  }
-  return best;
+  const unsampled = eligible.filter(
+    (option) => !hasFreshSample(input.resources.get(option.environmentId), input.now),
+  );
+  return highestPreference(unsampled.length > 0 ? unsampled : eligible, input.weights);
 }
