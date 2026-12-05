@@ -419,12 +419,6 @@ export function readThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
   return appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
 }
 
-export function subscribeThreadShells(
-  listener: (threads: ReadonlyArray<EnvironmentThreadShell>) => void,
-): () => void {
-  return appAtomRegistry.subscribe(environmentThreadShells.threadShellsAtom, listener);
-}
-
 export function readDelegatedUnderParent(): ReadonlySet<string> {
   return appAtomRegistry.get(environmentThreadShells.delegatedUnderParentAtom);
 }

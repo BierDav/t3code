@@ -7,7 +7,7 @@ import {
   updateClientSettings,
 } from "~/hooks/useSettings";
 import type { MessageResolver } from "~/i18n/messages";
-import { migrateAutoPlacedThreads } from "~/lib/autoPlacementMigration";
+import { setMachineAutoWeight } from "~/lib/autoPlacementMigration";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -66,15 +66,10 @@ export function LoadBalancingSettings({
   const gt = useGT();
   const m = useMessages();
   const items = preferences.map((entry) => ({ ...entry, label: m(entry.label) }));
+  // Taking a machine out of Auto moves the threads Auto put there once that is saved; pinned
+  // threads stay.
   const setWeight = (environmentId: EnvironmentPresentation["environmentId"], weight: number) => {
-    const wasAvailable =
-      loadPreferenceForWeight(settings.loadBalancingWeights[environmentId]) !== 0;
-    void updateClientSettings({
-      loadBalancingWeights: { ...settings.loadBalancingWeights, [environmentId]: weight },
-    }).then(() => {
-      // Taking a machine out of Auto moves the threads Auto put there; pinned threads stay.
-      if (wasAvailable && weight === 0) void migrateAutoPlacedThreads(environmentId);
-    });
+    void setMachineAutoWeight(environmentId, weight);
   };
 
   if (environments.length < 2) return null;
