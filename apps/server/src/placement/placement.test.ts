@@ -659,7 +659,20 @@ describe("Prism placement sync", () => {
             { selection: claude("claude-1/claude-opus-5-5"), enabled: true },
           ],
           next: claude("claude-1/claude-opus-5-5"),
-          ranked: [],
+          ranked: [
+            {
+              selection: claude("claude-david/claude-opus-5-5"),
+              state: "over_threshold",
+              reason: "Past switch point",
+              runningThreads: 1,
+            },
+            {
+              selection: claude("claude-1/claude-opus-5-5"),
+              state: "ok",
+              reason: "Ready",
+              runningThreads: 0,
+            },
+          ],
         },
       ],
       moves: [input.move],
@@ -963,7 +976,20 @@ describe("Prism placement sync", () => {
           { selection: claude("claude-1/claude-opus-5-5"), enabled: true },
         ],
         next: claude("claude-1/claude-opus-5-5"),
-        ranked: [],
+        ranked: [
+          {
+            selection: claude("claude-david/claude-opus-5-5"),
+            state: "over_threshold",
+            reason: "Past switch point",
+            runningThreads: 1,
+          },
+          {
+            selection: claude("claude-1/claude-opus-5-5"),
+            state: "ok",
+            reason: "Ready",
+            runningThreads: 0,
+          },
+        ],
       },
     ],
     moves,
@@ -1451,6 +1477,7 @@ describe("Prism placement sync", () => {
       expect(dispatched[1]).toMatchObject({
         type: "message.dispatch",
         threadId: childId,
+        expectedLatestRunId: run2Id,
         modelSelection: one,
         text: "Prism failover restart prompt #2",
         dispatchMode: { type: "start_immediately" },
@@ -1538,6 +1565,15 @@ describe("Prism placement sync", () => {
       flipRunningOnReread: false,
     },
     {
+      name: "expectedRunId is missing on the restart instruction",
+      threadOverrides: {},
+      parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
+      acceptsNewWork: true,
+      targetInProfile: true,
+      expectedRunId: undefined,
+      flipRunningOnReread: false,
+    },
+    {
       name: "expectedRunId does not match the live thread's latestRunId",
       threadOverrides: {},
       parentRecord: { archivedAt: null, deletedAt: null, settledOverride: null, cancelled: false },
@@ -1617,7 +1653,7 @@ describe("Prism placement sync", () => {
               to: targetInProfile ? david : one,
               reason: "Restarting delegate.",
               prompt: "Continue where you left off.",
-              expectedRunId,
+              ...(expectedRunId === undefined ? {} : { expectedRunId }),
             },
           ],
         };
@@ -1869,6 +1905,163 @@ describe("Prism placement sync", () => {
         state.httpDown = true;
         yield* worker.sweep();
         expect(dispatched).toHaveLength(0);
+      }),
+  );
+
+  it.effect(
+    "fails closed on legacy usage-limit moves targeting an account missing from the current profile",
+    () =>
+      Effect.gen(function* () {
+        let nowMs = 1_000_000;
+        const david = claude("claude-david/claude-opus-5-5");
+        const removed = claude("claude-removed/claude-opus-5-5");
+        const thread = liveThread({
+          id: ThreadId.make("thr-legacy-removed"),
+          status: "failed",
+          activityRunStatus: undefined,
+          activeRunId: null,
+          latestRunId: RunId.make("run-legacy-1"),
+          latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 60_000),
+          lastErrorClass: "usage_limit",
+        });
+        const response: PrismSyncResponse = {
+          v: 1,
+          checkedAt: "2026-11-21T18:20:00Z",
+          profiles: [
+            {
+              id: "coding",
+              label: "Coding",
+              entries: [{ selection: david, enabled: true }],
+              next: null,
+              ranked: [
+                { selection: david, state: "exhausted", reason: "Spent", runningThreads: 0 },
+              ],
+            },
+          ],
+          moves: [
+            {
+              id: "legacy-removed-target-1",
+              threadId: thread.id,
+              from: david,
+              to: removed,
+              reason: "Stale target removed from profile",
+            },
+          ],
+        };
+        const { worker, dispatched, fetched, state } = yield* harness({
+          thread,
+          response,
+          nowMs: () => nowMs,
+        });
+
+        yield* worker.sweep();
+        expect(dispatched).toHaveLength(0);
+
+        nowMs += 31_000;
+        state.response = { ...response, moves: [] };
+        yield* worker.sweep();
+        expect(fetched[1]?.moves).toEqual([
+          {
+            id: "legacy-removed-target-1",
+            state: "failed",
+            detail: "the destination cannot take new work",
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "offline same-account reset resume requires the current account to remain in the profile and accept new work",
+    () =>
+      Effect.gen(function* () {
+        let nowMs = 1_000_000;
+        const david = claude("claude-david/claude-opus-5-5");
+        const one = claude("claude-1/claude-opus-5-5");
+        const resetThread = liveThread({
+          id: ThreadId.make("thr-offline-reset"),
+          status: "failed",
+          activityRunStatus: undefined,
+          activeRunId: null,
+          latestRunId: RunId.make("run-reset-1"),
+          latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 10 * 60_000),
+          usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 5_000)),
+          lastErrorClass: "usage_limit",
+        });
+
+        // 1. Current account is disabled in the profile (and no other healthy account) -> refuse resume.
+        const disabledResponse: PrismSyncResponse = {
+          v: 1,
+          checkedAt: "2026-11-21T18:20:00Z",
+          profiles: [
+            {
+              id: "coding",
+              label: "Coding",
+              entries: [
+                { selection: david, enabled: false },
+                { selection: one, enabled: false },
+              ],
+              next: null,
+              ranked: [
+                { selection: david, state: "disabled", reason: "Switched off", runningThreads: 0 },
+                { selection: one, state: "disabled", reason: "Switched off", runningThreads: 0 },
+              ],
+            },
+          ],
+          moves: [],
+        };
+        const disabledHarness = yield* harness({
+          thread: resetThread,
+          response: disabledResponse,
+          nowMs: () => nowMs,
+        });
+        yield* disabledHarness.worker.sweep();
+        disabledHarness.state.httpDown = true;
+        nowMs += 31_000;
+        yield* disabledHarness.worker.sweep();
+        expect(disabledHarness.dispatched).toHaveLength(0);
+
+        // 2. Current account is enabled and healthy after reset -> offline resume dispatches with expectedLatestRunId.
+        const futureResetThread = liveThread({
+          ...resetThread,
+          latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 5 * 60_000),
+          usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 10_000)),
+        });
+        const healthyResponse: PrismSyncResponse = {
+          v: 1,
+          checkedAt: "2026-11-21T18:20:00Z",
+          profiles: [
+            {
+              id: "coding",
+              label: "Coding",
+              entries: [{ selection: david, enabled: true }],
+              next: david,
+              ranked: [
+                { selection: david, state: "exhausted", reason: "Spent", runningThreads: 0 },
+              ],
+            },
+          ],
+          moves: [],
+        };
+        const healthyHarness = yield* harness({
+          thread: futureResetThread,
+          response: healthyResponse,
+          nowMs: () => nowMs,
+        });
+        // Seed local settings via sync before reset (still waiting -> 0 dispatches).
+        yield* healthyHarness.worker.sweep();
+        expect(healthyHarness.dispatched).toHaveLength(0);
+
+        // Now Prism goes offline and the reset time passes -> local decision marks account ok and resumes.
+        healthyHarness.state.httpDown = true;
+        nowMs += 35_000;
+        yield* healthyHarness.worker.sweep();
+        expect(healthyHarness.dispatched).toHaveLength(1);
+        expect(healthyHarness.dispatched[0]).toMatchObject({
+          type: "message.dispatch",
+          threadId: futureResetThread.id,
+          expectedLatestRunId: RunId.make("run-reset-1"),
+          modelSelection: david,
+        });
       }),
   );
 });

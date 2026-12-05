@@ -343,6 +343,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
       commandId: CommandId.make(`placement-move:${key}`),
       messageId: MessageId.make(`placement-move:${key}`),
       threadId: thread.id,
+      expectedLatestRunId: move.runId,
       modelSelection: move.to,
       text: continuationText(move.from, move.to, move.reason),
       attachments: [],
@@ -817,12 +818,8 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
               });
         const target = decision?.ranked.find((entry) => sameEntry(entry.selection, prismMove.to));
         if (
-          (isRestart &&
+          ((isRestart || !inPlace(prismMove)) &&
             (decision === null || target === undefined || !placementAcceptsNewWork(target))) ||
-          (!isRestart &&
-            !inPlace(prismMove) &&
-            target !== undefined &&
-            !placementAcceptsNewWork(target)) ||
           placementLimitedUntil(book, prismMove.to, nowMs) !== null
         ) {
           pendingAcks.push({
@@ -834,6 +831,14 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
         }
         const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
         if (isRestart) {
+          if (prismMove.expectedRunId === undefined || prismMove.expectedRunId.length === 0) {
+            pendingAcks.push({
+              id: prismMove.id,
+              state: "failed",
+              detail: "restart instruction is missing expectedRunId",
+            });
+            continue;
+          }
           // Re-read live thread state right before dispatch to guard against stale instructions.
           const freshShell = yield* projections.getShellSnapshot({ location: "active" });
           const freshThread = freshShell.threads.find((candidate) => candidate.id === thread.id);
@@ -867,7 +872,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
             continue;
           }
           const runId = freshThread.latestRunId!;
-          if (prismMove.expectedRunId !== undefined && runId !== prismMove.expectedRunId) {
+          if (runId !== prismMove.expectedRunId) {
             pendingAcks.push({
               id: prismMove.id,
               state: "failed",
@@ -891,6 +896,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
               commandId: CommandId.make(`placement-restart:${prismMove.id}`),
               messageId: MessageId.make(`placement-restart:${prismMove.id}`),
               threadId: freshThread.id,
+              expectedLatestRunId: runId,
               modelSelection: prismMove.to,
               text: prismMove.prompt ?? `Continue where you left off. ${prismMove.reason}`,
               attachments: [],
@@ -1134,13 +1140,22 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
       }
 
       // A limit that resets soon is waited for on the same account, which keeps its prompt
-      // cache, unless another account must take work before its weekly allowance is wasted.
+      // cache, unless another account must take work before its weekly allowance is wasted
+      // or the current account is no longer an active profile entry.
+      const currentTarget = decision.ranked.find((entry) =>
+        sameEntry(entry.selection, thread.modelSelection),
+      );
       if (
         !isLive(thread) &&
         thread.status === "failed" &&
         thread.lastErrorClass === "usage_limit" &&
         thread.latestRunId !== null &&
         thread.pendingRuntimeRequest === null &&
+        thread.settledOverride !== "settled" &&
+        (thread.snoozedUntil == null || DateTime.toEpochMillis(thread.snoozedUntil) <= nowMs) &&
+        currentTarget !== undefined &&
+        currentTarget.state !== "disabled" &&
+        currentTarget.state !== "unavailable" &&
         placementWaitsForReset({
           decision,
           policy: activeSettings.placementPolicy,
@@ -1151,6 +1166,12 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
       ) {
         const resetAtMs = Date.parse(thread.usageLimitResetAt ?? "");
         if (nowMs < resetAtMs || nowMs - resetAtMs > LIMIT_FAILURE_WINDOW_MS) continue;
+        if (
+          !placementAcceptsNewWork(currentTarget) ||
+          placementLimitedUntil(book, thread.modelSelection, nowMs) !== null
+        ) {
+          continue;
+        }
         const failureKey = `${thread.id}:${thread.latestRunId}`;
         if (handledFailures.has(failureKey)) continue;
         handledFailures.add(failureKey);
@@ -1160,6 +1181,7 @@ export const makePlacementWorker = Effect.fn("PlacementWorker.make")(function* (
             commandId: CommandId.make(`placement-resume:${failureKey}`),
             messageId: MessageId.make(`placement-resume:${failureKey}`),
             threadId: thread.id,
+            expectedLatestRunId: thread.latestRunId,
             usageLimitContinuationOfRunId: thread.latestRunId,
             modelSelection: thread.modelSelection,
             text: "Continue where you left off. Your usage limit has reset.",
