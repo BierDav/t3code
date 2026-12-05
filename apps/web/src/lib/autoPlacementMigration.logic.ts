@@ -1,4 +1,3 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { chooseLoadBalancedEnvironment } from "@t3tools/client-runtime/load-balancing";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import {
@@ -31,6 +30,7 @@ export type MigrationThreadShell = Pick<
   EnvironmentThreadShell,
   | "environmentId"
   | "id"
+  | "autoPlaced"
   | "archivedAt"
   | "deletedAt"
   | "handoff"
@@ -48,13 +48,12 @@ export function threadIsBusyForMigration(thread: MigrationThreadShell): boolean 
 
 /**
  * Threads on `sourceEnvironmentId` that Auto machine selection put there and that can still
- * move. Threads the user pinned to that machine are not in `autoPlacedThreadKeys`, so they stay.
+ * move. Threads the user pinned to that machine are not `autoPlaced`, so they stay.
  * Idle threads move now; busy ones wait for their turn to end.
  */
 export function selectAutoPlacedThreadsToMigrate<Thread extends MigrationThreadShell>(
   threads: ReadonlyArray<Thread>,
   sourceEnvironmentId: EnvironmentId,
-  autoPlacedThreadKeys: ReadonlySet<string>,
 ): { readonly idle: Thread[]; readonly busy: Thread[] } {
   const idle: Thread[] = [];
   const busy: Thread[] = [];
@@ -64,9 +63,7 @@ export function selectAutoPlacedThreadsToMigrate<Thread extends MigrationThreadS
       thread.deletedAt !== null ||
       thread.archivedAt !== null ||
       !threadCanStartHandoff(thread.handoff) ||
-      !autoPlacedThreadKeys.has(
-        scopedThreadKey({ environmentId: thread.environmentId, threadId: thread.id }),
-      )
+      thread.autoPlaced !== true
     ) {
       continue;
     }

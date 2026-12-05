@@ -160,7 +160,6 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
-import { markThreadAutoPlaced } from "../../autoPlacedThreadStore";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { SessionPhase } from "../../types";
 import type { DraftSessionState } from "../../composerDraftStore";
@@ -1614,6 +1613,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       branch: activeThreadBranch,
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
+                      ...(sentToAutoPlacedMachine ? { autoPlaced: true } : {}),
                     },
                   }
                 : {}),
@@ -1695,9 +1695,6 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
-        if (sentDraftThreadRef && sentToAutoPlacedMachine) {
-          markThreadAutoPlaced(sentDraftThreadRef);
-        }
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

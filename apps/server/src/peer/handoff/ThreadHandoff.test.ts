@@ -414,7 +414,11 @@ const createThread = (
     worktreePath: laptopRepo,
   });
 
-const seedThread = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, laptopRepo: string) =>
+const seedThread = (
+  laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
+  laptopRepo: string,
+  options: { readonly autoPlaced?: boolean } = {},
+) =>
   Effect.gen(function* () {
     yield* laptopEnv.orchestrator.dispatch({
       type: "thread.create",
@@ -429,6 +433,7 @@ const seedThread = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, la
       interactionMode: "default",
       branch: null,
       worktreePath: laptopRepo,
+      ...(options.autoPlaced === true ? { autoPlaced: true } : {}),
     });
     yield* laptopEnv.orchestrator.dispatch({
       type: "message.dispatch",
@@ -529,7 +534,8 @@ it.live.each([0, 2])(
         const dropped = yield* Ref.make(lost);
         const a = yield* makeLaptop(laptopRepo, laptopTurns, undefined, dropped);
         yield* linkTo(a.links, b, "full-access");
-        yield* seedThread(a, laptopRepo);
+        // Auto machine selection put it on the laptop.
+        yield* seedThread(a, laptopRepo, { autoPlaced: true });
 
         // The thread's work on the laptop: an unpushed commit, then uncommitted edits.
         yield* git(laptopRepo, ["checkout", "--quiet", "-b", "fix/login"]);
@@ -569,6 +575,9 @@ it.live.each([0, 2])(
         // On the box: the thread, its history, its first run with that context.
         const there = yield* idle(b.orchestrator, moved.threadId);
         expect(there.thread.historyOrigin).toBe("v1_import");
+        // Still Auto-placed, so turning Auto off for the box moves it on again.
+        expect(there.thread.autoPlaced).toBe(true);
+        expect((yield* b.orchestrator.getThreadShell(moved.threadId))?.autoPlaced).toBe(true);
         expect(there.messages.some((message) => message.text.includes("LAPTOP_QUESTION"))).toBe(
           true,
         );
@@ -626,6 +635,8 @@ it.live("a thread on a branch ending in a nonbreaking space lands on that branch
 
       const there = yield* idle(b.orchestrator, moved.threadId);
       expect(there.thread.branch).toBe(branch);
+      // The user picked the laptop, so the thread stays pinned where it lands.
+      expect(there.thread.autoPlaced).toBeUndefined();
       expect(yield* git(there.thread.worktreePath!, ["symbolic-ref", "--short", "HEAD"])).toBe(
         `${branch}\n`,
       );
