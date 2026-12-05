@@ -927,7 +927,22 @@ it.live(
         yield* runTurn("turn-1", "Wrap up and move this to the box.");
         expect(yield* askToMove).toMatchObject({ environmentId: "unlinked-suggestion" });
         expect(yield* handoffState).toBe(null);
+        const moveByHand = a.handoff.start({
+          threadId,
+          environmentId: box.environmentId,
+          projectId: ProjectId.make("project:box"),
+        });
+        // A move nobody asked for waits for the turn, and says so for a client that retries.
+        expect(yield* Effect.flip(moveByHand)).toMatchObject({
+          reason: "refused",
+          refusal: "busy",
+        });
         expect((yield* accept).state).toBe("pending");
+        // A second move while this one is under way, as from another tab, is told it is moving.
+        expect(yield* Effect.flip(moveByHand)).toMatchObject({
+          reason: "refused",
+          refusal: "moving",
+        });
         expect((yield* cards).map((card) => card.status)).toEqual(["accepted"]);
         const [accepted] = (yield* a.orchestrator.getThreadProjection(threadId)).turnItems.filter(
           (item) => item.type === "handoff_request",

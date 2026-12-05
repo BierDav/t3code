@@ -6,11 +6,13 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
-  type EnvironmentId,
+  EnvironmentId,
   type HostResourcesSnapshot,
   resolveProjectProviderInstanceEnabled,
-  type ScopedThreadRef,
+  ScopedThreadRef,
+  ThreadHandoffError,
 } from "@t3tools/contracts";
+import { Schema } from "effect";
 import { msg, part, plural } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
@@ -22,6 +24,7 @@ import {
   subscribeClientSettingsHydration,
   updateClientSettings,
 } from "../hooks/useSettings";
+import { readLocalStorageValue, writeLocalStorageValue } from "../hooks/useLocalStorage";
 import { m } from "../i18n/messages";
 import { appAtomRegistry, subscribeAtomChanges } from "../rpc/atomRegistry";
 import { readThreadShell, readThreadShells } from "../state/entities";
@@ -33,8 +36,17 @@ import { environmentThreadShells } from "../state/threads";
 import { machineCanRunThread } from "./autoPlacementMigration.logic";
 import {
   createAutoPlacementMigration,
+  type DrainState,
   type MigrationSummary,
 } from "./autoPlacementMigration.queue";
+
+/** The Auto moves this browser started, so a reload resumes them and only them. */
+const DRAIN_STORAGE_KEY = "t3code:auto-placement-drain:v1";
+const DrainStateSchema = Schema.Struct({
+  threads: Schema.Array(ScopedThreadRef),
+  machines: Schema.Array(EnvironmentId),
+});
+const EMPTY_DRAIN: DrainState = { threads: [], machines: [] };
 
 const isConnected = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.connection.phase === "connected";
@@ -45,6 +57,10 @@ const machineLabel = (environmentId: EnvironmentId) =>
 const threadLabel = (ref: ScopedThreadRef) => readThreadShell(ref)?.title || ref.threadId;
 
 const failureMessage = (error: unknown) => (error instanceof Error ? error.message : null);
+
+/** Why the server did not start a move, when it says; older servers give only a message. */
+const isThreadHandoffError = Schema.is(ThreadHandoffError);
+const startRefusal = (error: unknown) => (isThreadHandoffError(error) ? error.refusal : undefined);
 
 async function readHostResources(
   environmentIds: ReadonlyArray<EnvironmentId>,
@@ -214,13 +230,19 @@ const migration = createAutoPlacementMigration({
       },
       { reportFailure: false },
     );
-    if (started._tag === "Success") return { ok: true, value: undefined };
-    return {
-      ok: false,
-      message: isAtomCommandInterrupted(started)
-        ? null
-        : failureMessage(squashAtomCommandFailure(started)),
-    };
+    if (started._tag === "Success") return { ok: true };
+    if (isAtomCommandInterrupted(started)) return { ok: false, message: null };
+    const failure = squashAtomCommandFailure(started);
+    return { ok: false, message: failureMessage(failure), refusal: startRefusal(failure) };
+  },
+  loadDrain: () => readLocalStorageValue(DRAIN_STORAGE_KEY, EMPTY_DRAIN, DrainStateSchema),
+  saveDrain: (state) => {
+    writeLocalStorageValue(
+      DRAIN_STORAGE_KEY,
+      state.threads.length === 0 && state.machines.length === 0 ? null : state,
+      EMPTY_DRAIN,
+      Schema.NullOr(DrainStateSchema),
+    );
   },
   reportMoving: (ref, target) => {
     toastManager.add({

@@ -17,16 +17,43 @@ import {
 
 export type MoveOutcome =
   | { readonly kind: "moving"; readonly target: ThreadHandoffOption }
+  /** Another tab or client already started this thread's move. */
+  | { readonly kind: "already-moving" }
   | { readonly kind: "no-target" }
   | { readonly kind: "failed"; readonly message: string | null }
-  /** A turn started or the machine went away while the move was being prepared; it waits. */
-  | { readonly kind: "deferred" }
+  /**
+   * A turn started or the machine went away while the move was being prepared; it waits.
+   * `refused` when the server turned the move down for it, so retries back off.
+   */
+  | { readonly kind: "deferred"; readonly refused?: true }
   /** Auto came back on for the machine, or the thread no longer needs to leave it. */
   | { readonly kind: "cancelled" };
 
 type Result<A> =
   | { readonly ok: true; readonly value: A }
   | { readonly ok: false; readonly message: string | null };
+
+/** Why the server did not start a move: see `ThreadHandoffError.refusal`. */
+export type StartRefusal = "busy" | "moving";
+
+export type StartResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly message: string | null;
+      readonly refusal?: StartRefusal | undefined;
+    };
+
+/**
+ * What this client is draining, kept across reloads. Only moves this client began are resumed,
+ * so two clients with opposite Manual-only machines never pass a thread back and forth.
+ */
+export interface DrainState {
+  /** Threads queued to leave a machine this client turned Manual only. */
+  readonly threads: ReadonlyArray<ScopedThreadRef>;
+  /** Machines this client turned Manual only that may still show Auto threads it has not seen. */
+  readonly machines: ReadonlyArray<EnvironmentId>;
+}
 
 export interface MigrationSummary {
   readonly moving: number;
@@ -62,7 +89,9 @@ export interface AutoPlacementMigrationDeps<Thread extends MigrationThreadShell>
     >
   >;
   /** Starts T3's thread move as Auto machine selection's, so the thread stays Auto-placed. */
-  readonly startMove: (ref: ScopedThreadRef, target: ThreadHandoffOption) => Promise<Result<void>>;
+  readonly startMove: (ref: ScopedThreadRef, target: ThreadHandoffOption) => Promise<StartResult>;
+  readonly loadDrain: () => DrainState;
+  readonly saveDrain: (state: DrainState) => void;
   readonly reportMoving: (ref: ScopedThreadRef, target: ThreadHandoffOption) => void;
   readonly reportStays: (
     ref: ScopedThreadRef,
@@ -87,11 +116,20 @@ const RETRY_MAX_MS = 5 * 60_000;
 /** How long a started move may take to show on the thread before the thread counts again. */
 const STARTED_MOVE_GRACE_MS = 2 * 60_000;
 const DEFERRED_RETRY_MS = 1_000;
+/**
+ * How long a machine stays connected before this client trusts it has seen its threads: a
+ * queued thread still missing then is gone, and a machine turned Manual only has shown its Auto
+ * threads. Until then, an Auto thread showing up on that machine joins the drain.
+ */
+const SHELL_SYNC_GRACE_MS = 30_000;
+
+const retryDelay = (failures: number) =>
+  Math.min(RETRY_BASE_MS * 2 ** (failures - 1), RETRY_MAX_MS);
 
 /**
- * Moves Auto threads off Manual-only machines over T3's thread move. A thread stays queued until
- * its move starts: through a turn, a disconnect, or a refused or targetless move (retried with
- * backoff). The queue rebuilds from threads and saved settings, so a reload loses nothing.
+ * Moves Auto threads off machines this client turned Manual only. A thread stays queued, and
+ * saved across reloads, until its move starts. Threads this client did not queue stay, so two
+ * clients with opposite settings never pass a thread back and forth.
  */
 export function createAutoPlacementMigration<Thread extends MigrationThreadShell>(
   deps: AutoPlacementMigrationDeps<Thread>,
@@ -103,16 +141,34 @@ export function createAutoPlacementMigration<Thread extends MigrationThreadShell
    * movable, and queueing it again would ask the server for a second move.
    */
   const started = new Map<string, { readonly ref: ScopedThreadRef; readonly at: number }>();
-  /** Weight changes not yet saved; until they are, they move nothing. */
-  let savingWeights = 0;
+  /** Machines turned Manual only here whose Auto threads this client still picks up. */
+  const discovering = new Set<EnvironmentId>();
+  /** When each machine this client drains was last seen connecting. */
+  const connectedSince = new Map<EnvironmentId, number>();
   let cancelTimer: (() => void) | null = null;
   let timerAt = Number.POSITIVE_INFINITY;
 
-  const enqueue = (thread: Thread) => {
-    const ref = deps.threadRef(thread);
+  const enqueueRef = (ref: ScopedThreadRef) => {
     const key = deps.threadKey(ref);
     if (!queue.has(key)) queue.set(key, { ref, failures: 0, retryAt: 0, reported: false });
     return key;
+  };
+  const enqueue = (thread: Thread) => enqueueRef(deps.threadRef(thread));
+
+  const restored = deps.loadDrain();
+  for (const ref of restored.threads) enqueueRef(ref);
+  for (const environmentId of restored.machines) discovering.add(environmentId);
+  let savedDrain = JSON.stringify(restored);
+
+  const persist = () => {
+    const threads = new Map<string, ScopedThreadRef>();
+    for (const [key, entry] of queue) threads.set(key, entry.ref);
+    for (const [key, move] of started) threads.set(key, move.ref);
+    const state: DrainState = { threads: [...threads.values()], machines: [...discovering] };
+    const serialized = JSON.stringify(state);
+    if (serialized === savedDrain) return;
+    savedDrain = serialized;
+    deps.saveDrain(state);
   };
 
   /** Whether the thread still has to leave and can move now, from the latest settings. */
@@ -163,8 +219,15 @@ export function createAutoPlacementMigration<Thread extends MigrationThreadShell
       now: deps.now(),
     });
     if (target === null) return { kind: "no-target" };
-    const started = await deps.startMove(ref, target);
-    return started.ok ? { kind: "moving", target } : { kind: "failed", message: started.message };
+    const result = await deps.startMove(ref, target);
+    if (result.ok) return { kind: "moving", target };
+    if (result.refusal === "busy") return { kind: "deferred", refused: true };
+    if (result.refusal === "moving") return { kind: "already-moving" };
+    // An older server gives its reason only in words; the thread may show it by now.
+    const after = stillLeaving(ref);
+    if ("kind" in after)
+      return after.kind === "deferred" ? { kind: "deferred", refused: true } : after;
+    return { kind: "failed", message: result.message };
   };
 
   const attempt = (key: string, entry: QueueEntry, report: boolean): Promise<MoveOutcome> => {
@@ -182,18 +245,27 @@ export function createAutoPlacementMigration<Thread extends MigrationThreadShell
             started.set(key, { ref: entry.ref, at: deps.now() });
             if (report) deps.reportMoving(entry.ref, outcome.target);
             break;
+          case "already-moving":
+            queue.delete(key);
+            started.set(key, { ref: entry.ref, at: deps.now() });
+            break;
           case "cancelled":
             queue.delete(key);
             break;
           case "deferred":
-            // The thread is busy or its machine is away; the next check finds out which.
-            entry.retryAt = deps.now() + DEFERRED_RETRY_MS;
+            // The thread is busy or its machine is away; the next check finds out which. Once
+            // the thread shows the turn the server saw, the move goes again when it ends.
+            if (outcome.refused === true) {
+              entry.failures += 1;
+              entry.retryAt = deps.now() + retryDelay(entry.failures);
+            } else {
+              entry.retryAt = deps.now() + DEFERRED_RETRY_MS;
+            }
             break;
           case "no-target":
           case "failed":
             entry.failures += 1;
-            entry.retryAt =
-              deps.now() + Math.min(RETRY_BASE_MS * 2 ** (entry.failures - 1), RETRY_MAX_MS);
+            entry.retryAt = deps.now() + retryDelay(entry.failures);
             if (report && !entry.reported) deps.reportStays(entry.ref, outcome);
             entry.reported = true;
             break;
@@ -239,11 +311,26 @@ export function createAutoPlacementMigration<Thread extends MigrationThreadShell
     }
   };
 
+  /** Whether the machine has been connected long enough for its threads to have shown up. */
+  const machineSynced = (environmentId: EnvironmentId, now: number) => {
+    const since = connectedSince.get(environmentId);
+    if (since === undefined) return false;
+    if (now - since >= SHELL_SYNC_GRACE_MS) return true;
+    wakeAt(since + SHELL_SYNC_GRACE_MS);
+    return false;
+  };
+
   /** Brings the queue in line with the threads and settings, then starts the moves it can. */
   function reconcile() {
     const settings = deps.readSettings();
     if (!settings.hydrated) return;
     const now = deps.now();
+    const draining = new Set<EnvironmentId>(discovering);
+    for (const entry of queue.values()) draining.add(entry.ref.environmentId);
+    for (const environmentId of draining) {
+      if (!deps.isConnected(environmentId)) connectedSince.delete(environmentId);
+      else if (!connectedSince.has(environmentId)) connectedSince.set(environmentId, now);
+    }
     for (const [key, move] of started) {
       const thread = deps.readThread(move.ref);
       if (
@@ -257,32 +344,48 @@ export function createAutoPlacementMigration<Thread extends MigrationThreadShell
     for (const [key, entry] of queue) {
       if (inProgress.has(key)) continue;
       const thread = deps.readThread(entry.ref);
-      if (thread === null || !threadMustLeaveItsMachine(thread, settings.weights)) {
+      // After a reload a thread shows up only once its machine sends it.
+      if (
+        thread === null
+          ? machineSynced(entry.ref.environmentId, now)
+          : !threadMustLeaveItsMachine(thread, settings.weights)
+      ) {
         queue.delete(key);
       }
     }
-    // A machine turned Manual only moves its threads only once that change is saved.
-    if (savingWeights === 0) {
+    for (const environmentId of discovering) {
+      if (isAvailableForAuto(settings.weights, environmentId)) {
+        discovering.delete(environmentId);
+        continue;
+      }
       for (const thread of deps.readThreads()) {
         if (
+          thread.environmentId === environmentId &&
           threadMustLeaveItsMachine(thread, settings.weights) &&
           !started.has(deps.threadKey(deps.threadRef(thread)))
         ) {
           enqueue(thread);
         }
       }
+      if (machineSynced(environmentId, now)) discovering.delete(environmentId);
     }
+    persist();
     pump();
   }
 
   /** Moves the threads Auto put on a machine just turned Manual only, and sums up how it went. */
   const migrateFrom = async (sourceEnvironmentId: EnvironmentId): Promise<void> => {
     if (isAvailableForAuto(deps.readSettings().weights, sourceEnvironmentId)) return;
+    // Threads this client cannot see yet, as on a machine that is offline, join once it connects.
+    discovering.add(sourceEnvironmentId);
     const { idle, busy } = selectAutoPlacedThreadsToMigrate(
       deps.readThreads(),
       sourceEnvironmentId,
     );
-    if (idle.length === 0 && busy.length === 0) return;
+    if (idle.length === 0 && busy.length === 0) {
+      reconcile();
+      return;
+    }
     for (const thread of busy) enqueue(thread);
     const attempts = idle.flatMap((thread) => {
       const key = enqueue(thread);
@@ -292,7 +395,9 @@ export function createAutoPlacementMigration<Thread extends MigrationThreadShell
     reconcile();
     const outcomes = await Promise.all(attempts);
     deps.reportSummary(sourceEnvironmentId, {
-      moving: outcomes.filter((outcome) => outcome.kind === "moving").length,
+      moving: outcomes.filter(
+        (outcome) => outcome.kind === "moving" || outcome.kind === "already-moving",
+      ).length,
       waiting: busy.length + outcomes.filter((outcome) => outcome.kind === "deferred").length,
       stranded: outcomes.filter((outcome) => outcome.kind === "no-target").length,
       failures: outcomes.flatMap((outcome) => (outcome.kind === "failed" ? [outcome.message] : [])),
@@ -305,13 +410,7 @@ export function createAutoPlacementMigration<Thread extends MigrationThreadShell
    */
   const setMachineWeight = async (environmentId: EnvironmentId, weight: number) => {
     const wasAvailable = isAvailableForAuto(deps.readSettings().weights, environmentId);
-    savingWeights += 1;
-    let saved = false;
-    try {
-      saved = await deps.saveWeight(environmentId, weight);
-    } finally {
-      savingWeights -= 1;
-    }
+    const saved = await deps.saveWeight(environmentId, weight);
     if (saved && wasAvailable && weight <= 0) {
       await migrateFrom(environmentId);
       return;

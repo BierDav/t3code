@@ -156,6 +156,19 @@ describe("migration targets", () => {
     expect(eligible.map((candidate) => candidate.environmentId)).toEqual([BIG]);
   });
 
+  it("skips machines where the user would have to choose the project", () => {
+    const eligible = eligibleMigrationTargets(
+      [{ ...option(SMALL), projectSelectionRequired: true }, option(BIG)],
+      {
+        sourceEnvironmentId: SOURCE,
+        weights: { [SOURCE]: 0 },
+        isConnected: connected,
+        canRunThread: canRunAnywhere,
+      },
+    );
+    expect(eligible.map((candidate) => candidate.environmentId)).toEqual([BIG]);
+  });
+
   it("picks the machine with the most free capacity, weighted by its preference", () => {
     const options = [option(BIG), option(SMALL), option(MANUAL), option(OFFLINE)];
     const resources = new Map([
