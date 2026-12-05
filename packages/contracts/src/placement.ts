@@ -171,11 +171,18 @@ export const PlacementCooldown = Schema.Struct({
   /** The provider instance and account, as `placementCooldownKey` forms it. */
   key: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
   until: Schema.DateTimeUtc,
+  /** The provider named no reset, so `until` is a guess that nothing should wait on. */
+  guessed: Schema.optionalKey(Schema.Boolean),
 });
 export type PlacementCooldown = typeof PlacementCooldown.Type;
 
+/** The most cooldowns one exchange carries. */
+export const MAX_PLACEMENT_COOLDOWNS_PER_EXCHANGE = 500;
+
 /** What linked environments exchange over `/api/peer-link/placement-cooldowns`, each way. */
 export const PlacementCooldownExchange = Schema.Struct({
-  cooldowns: Schema.Array(PlacementCooldown).check(Schema.isMaxLength(500)),
+  cooldowns: Schema.Array(PlacementCooldown).check(
+    Schema.isMaxLength(MAX_PLACEMENT_COOLDOWNS_PER_EXCHANGE),
+  ),
 });
 export type PlacementCooldownExchange = typeof PlacementCooldownExchange.Type;

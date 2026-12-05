@@ -20,6 +20,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  forgetUnlinkedPeerCooldowns,
   type PlacementBook,
   PlacementBookRef,
   recordPeerCooldowns,
@@ -34,17 +35,22 @@ const CooldownApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .annotateMerge(EnvironmentHttpApi.annotations);
 
 /**
- * The linked side's answer to a link: what this server knows. Only a full-access link may add
- * to it, since a cooldown keeps this server's own threads off an account.
+ * The linked side's answer to a link: what this server found itself. Only a full-access link may
+ * add to what it knows, since a cooldown keeps this server's own threads off an account.
  */
 export function answerPeerCooldowns(input: {
   readonly book: PlacementBook;
-  readonly caller: Pick<EnvironmentAuth.McpClientSession, "access">;
+  readonly caller: Pick<EnvironmentAuth.McpClientSession, "access" | "sessionId">;
   readonly exchange: PlacementCooldownExchange;
   readonly now: number;
 }): PlacementCooldownExchange {
   if (input.caller.access === "full-access") {
-    recordPeerCooldowns(input.book, input.exchange.cooldowns, input.now);
+    recordPeerCooldowns(
+      input.book,
+      { linkSessionId: input.caller.sessionId },
+      input.exchange.cooldowns,
+      input.now,
+    );
   }
   return { cooldowns: shareablePlacementCooldowns(input.book, input.now) };
 }
@@ -55,7 +61,7 @@ export type SendPeerCooldowns = (
   exchange: PlacementCooldownExchange,
 ) => Effect.Effect<PlacementCooldownExchange | null>;
 
-/** One round with every linked environment; what they answer joins the book. */
+/** One round with every linked environment; each answer replaces what that peer said before. */
 export const exchangePeerCooldowns = Effect.fn("placement.exchangePeerCooldowns")(
   function* (input: {
     readonly book: PlacementBook;
@@ -73,7 +79,14 @@ export const exchangePeerCooldowns = Effect.fn("placement.exchangePeerCooldowns"
             Effect.tap((answer) =>
               answer === null
                 ? Effect.void
-                : Effect.sync(() => recordPeerCooldowns(input.book, answer.cooldowns, input.now())),
+                : Effect.sync(() =>
+                    recordPeerCooldowns(
+                      input.book,
+                      { environmentId },
+                      answer.cooldowns,
+                      input.now(),
+                    ),
+                  ),
             ),
           ),
       { concurrency: 4, discard: true },
@@ -81,11 +94,16 @@ export const exchangePeerCooldowns = Effect.fn("placement.exchangePeerCooldowns"
   },
 );
 
-/** What this server has seen spent itself: a new entry here is worth telling the peers now. */
-function localCooldownFingerprint(book: PlacementBook, now: number) {
+/**
+ * What this server has seen spent itself: a new entry here is worth telling the peers now. Ends
+ * count to the minute, so a reading's reset that drifts by milliseconds is no news.
+ */
+export function localCooldownFingerprint(book: PlacementBook, now: number) {
   const parts: string[] = [];
   for (const source of [book.limitedUntilByAccount, book.spentUntilByAccount]) {
-    for (const [key, until] of source) if (until > now) parts.push(`${key}@${until}`);
+    for (const [key, until] of source) {
+      if (until > now) parts.push(`${key}@${Math.round(until / 60_000)}`);
+    }
   }
   return parts.toSorted().join("|");
 }
@@ -134,11 +152,18 @@ export const layer = Layer.effectDiscard(
         }
         const settings = yield* settingsService.getSettings;
         if (!settings.linkedEnvironmentsEnabled) return;
-        // Neither needs nor has anything to share.
-        if (Object.keys(settings.placementProfiles).length === 0 && fingerprint === "") return;
+        // Neither needs nor has anything to share, and the peers already heard it cleared.
+        if (
+          Object.keys(settings.placementProfiles).length === 0 &&
+          fingerprint === "" &&
+          lastFingerprint === ""
+        ) {
+          return;
+        }
         const peers = (yield* links.names).map((name) => name.environmentId);
         lastExchangeMs = now;
         lastFingerprint = fingerprint;
+        forgetUnlinkedPeerCooldowns(book, peers);
         if (peers.length === 0) return;
         yield* exchangePeerCooldowns({ book, peers, send, now: () => now });
       }),

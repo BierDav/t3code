@@ -1,12 +1,13 @@
-import type {
-  ModelSelection,
-  PlacementCooldown,
-  PlacementMove,
-  PlacementProfileDecision,
-  ProjectId,
-  ServerProvider,
-  ServerSettings,
-  UsageLimitSourceSnapshot,
+import {
+  MAX_PLACEMENT_COOLDOWNS_PER_EXCHANGE,
+  type ModelSelection,
+  type PlacementCooldown,
+  type PlacementMove,
+  type PlacementProfileDecision,
+  type ProjectId,
+  type ServerProvider,
+  type ServerSettings,
+  type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import {
   placementAcceptsNewWork,
@@ -25,6 +26,20 @@ const RECENT_BURN_WINDOW_MS = 15 * 60_000;
 const MAX_MOVES = 50;
 /** No cooldown a linked environment reports is kept for longer than this. */
 const MAX_PEER_COOLDOWN_MS = 8 * 24 * HOUR;
+/** A peer not heard from for this long is forgotten, with what it reported. */
+const PEER_COOLDOWN_STALE_MS = 10 * 60_000;
+
+interface PeerCooldown {
+  readonly until: number;
+  /** The peer's provider named no reset, so `until` is a guess. */
+  readonly guessed: boolean;
+}
+
+/** What one linked environment last reported; each report replaces the one before. */
+interface PeerCooldowns {
+  readonly receivedAt: number;
+  readonly byAccount: ReadonlyMap<string, PeerCooldown>;
+}
 
 interface Sample {
   readonly at: number;
@@ -49,8 +64,12 @@ export interface PlacementBook {
   readonly guessedLimitAccounts: Set<string>;
   /** Accounts this server's usage readings show spent, until their reset; replaced every sweep. */
   spentUntilByAccount: Map<string, number>;
-  /** Accounts linked environments report refused or spent, until their reset. */
-  readonly peerLimitedUntilByAccount: Map<string, number>;
+  /**
+   * Accounts each linked environment last reported refused or spent, keyed by the link it came
+   * over (`peerCooldownSource`). A report replaces that link's entry, so a cooldown the peer has
+   * cleared is gone here too.
+   */
+  readonly peerCooldownsBySource: Map<string, PeerCooldowns>;
   checkedAt: number;
 }
 
@@ -64,7 +83,7 @@ export function makePlacementBook(): PlacementBook {
     limitedUntilByAccount: new Map(),
     guessedLimitAccounts: new Set(),
     spentUntilByAccount: new Map(),
-    peerLimitedUntilByAccount: new Map(),
+    peerCooldownsBySource: new Map(),
     checkedAt: 0,
   };
 }
@@ -163,49 +182,103 @@ export function placementLimitedUntil(book: PlacementBook, selection: ModelSelec
   return reset > now ? reset : null;
 }
 
-function peerLimitedUntil(book: PlacementBook, selection: ModelSelection, now: number) {
-  const reset = book.peerLimitedUntilByAccount.get(placementCooldownKey(selection)) ?? 0;
-  return reset > now ? reset : null;
+/** Names a link a report came over: one this server made, or a peer's link to this server. */
+export type PeerCooldownSource =
+  | { readonly environmentId: string }
+  | { readonly linkSessionId: string };
+
+function peerCooldownSource(source: PeerCooldownSource) {
+  return "environmentId" in source
+    ? `environment:${source.environmentId}`
+    : `link-session:${source.linkSessionId}`;
 }
 
-/** Keeps what a linked environment reports, never past MAX_PEER_COOLDOWN_MS from now. */
+/** The latest a cooldown counts until, and whether that end is only a guess. */
+function laterCooldown(a: PeerCooldown | undefined, b: PeerCooldown): PeerCooldown {
+  if (a === undefined || b.until > a.until) return b;
+  // At the same end, a reported reset beats a guess.
+  return b.until === a.until && !b.guessed ? b : a;
+}
+
+function peerLimitedUntil(book: PlacementBook, selection: ModelSelection, now: number) {
+  const key = placementCooldownKey(selection);
+  let latest: PeerCooldown | undefined;
+  for (const peer of book.peerCooldownsBySource.values()) {
+    if (now - peer.receivedAt > PEER_COOLDOWN_STALE_MS) continue;
+    const cooldown = peer.byAccount.get(key);
+    if (cooldown !== undefined && cooldown.until > now) latest = laterCooldown(latest, cooldown);
+  }
+  return latest ?? null;
+}
+
+/**
+ * Replaces what one linked environment reported with its latest report, each end capped at
+ * MAX_PEER_COOLDOWN_MS from now. Peers not heard from in PEER_COOLDOWN_STALE_MS are dropped.
+ */
 export function recordPeerCooldowns(
   book: PlacementBook,
+  source: PeerCooldownSource,
   cooldowns: ReadonlyArray<PlacementCooldown>,
   now: number,
 ) {
-  for (const [key, until] of book.peerLimitedUntilByAccount) {
-    if (until <= now) book.peerLimitedUntilByAccount.delete(key);
+  for (const [id, peer] of book.peerCooldownsBySource) {
+    if (now - peer.receivedAt > PEER_COOLDOWN_STALE_MS) book.peerCooldownsBySource.delete(id);
   }
+  const byAccount = new Map<string, PeerCooldown>();
   for (const cooldown of cooldowns) {
     const until = Math.min(DateTime.toEpochMillis(cooldown.until), now + MAX_PEER_COOLDOWN_MS);
     if (until <= now) continue;
-    const known = book.peerLimitedUntilByAccount.get(cooldown.key) ?? 0;
-    if (until > known) book.peerLimitedUntilByAccount.set(cooldown.key, until);
+    const entry = { until, guessed: cooldown.guessed === true };
+    byAccount.set(cooldown.key, laterCooldown(byAccount.get(cooldown.key), entry));
+  }
+  book.peerCooldownsBySource.set(peerCooldownSource(source), { receivedAt: now, byAccount });
+}
+
+/**
+ * Forgets what came over links this server made and no longer has. Links peers made here end
+ * with their sessions, so those reports age out after PEER_COOLDOWN_STALE_MS instead.
+ */
+export function forgetUnlinkedPeerCooldowns(
+  book: PlacementBook,
+  linkedEnvironmentIds: ReadonlyArray<string>,
+) {
+  const linked = new Set(
+    linkedEnvironmentIds.map((environmentId) => peerCooldownSource({ environmentId })),
+  );
+  for (const source of book.peerCooldownsBySource.keys()) {
+    if (source.startsWith("environment:") && !linked.has(source)) {
+      book.peerCooldownsBySource.delete(source);
+    }
   }
 }
 
 /**
- * Every cooldown this server knows of, its own and those linked environments reported, so an
- * environment linked to only one of them still hears of the others.
+ * The cooldowns this server found itself, never what peers reported: a peer that clears its own
+ * cooldown must not hear it back from another machine. At most
+ * MAX_PLACEMENT_COOLDOWNS_PER_EXCHANGE, the soonest-ending dropped first.
  */
 export function shareablePlacementCooldowns(
   book: PlacementBook,
   now: number,
 ): ReadonlyArray<PlacementCooldown> {
-  const merged = new Map<string, number>();
-  for (const source of [
-    book.limitedUntilByAccount,
-    book.spentUntilByAccount,
-    book.peerLimitedUntilByAccount,
-  ]) {
-    for (const [key, until] of source) {
-      if (until > now && until > (merged.get(key) ?? 0)) merged.set(key, until);
-    }
+  const merged = new Map<string, PeerCooldown>();
+  for (const [key, until] of book.limitedUntilByAccount) {
+    if (until <= now) continue;
+    const guessed = book.guessedLimitAccounts.has(key);
+    merged.set(key, laterCooldown(merged.get(key), { until, guessed }));
+  }
+  for (const [key, until] of book.spentUntilByAccount) {
+    if (until > now) merged.set(key, laterCooldown(merged.get(key), { until, guessed: false }));
   }
   return [...merged]
+    .toSorted(([, a], [, b]) => b.until - a.until)
+    .slice(0, MAX_PLACEMENT_COOLDOWNS_PER_EXCHANGE)
     .toSorted(([a], [b]) => a.localeCompare(b))
-    .map(([key, until]) => ({ key, until: DateTime.makeUnsafe(until) }));
+    .map(([key, { until, guessed }]) => ({
+      key,
+      until: DateTime.makeUnsafe(until),
+      ...(guessed ? { guessed: true } : {}),
+    }));
 }
 
 export function decideProfile(
@@ -251,16 +324,21 @@ export function decideProfile(
             }),
       };
     }
-    const peerReset = peerLimitedUntil(book, entry.selection, input.now);
-    if (peerReset !== null && entry.state !== "exhausted") {
+    const peer = peerLimitedUntil(book, entry.selection, input.now);
+    if (peer !== null && entry.state !== "exhausted") {
       return {
         ...entry,
         state: "exhausted" as const,
         reason: "A linked environment reports this account is out of usage until its reset.",
-        session: {
-          usedPercent: 100,
-          resetsAt: DateTime.formatIso(DateTime.makeUnsafe(peerReset)),
-        },
+        // As for a local guess: nothing should wait on an end the peer's provider never named.
+        ...(peer.guessed
+          ? {}
+          : {
+              session: {
+                usedPercent: 100,
+                resetsAt: DateTime.formatIso(DateTime.makeUnsafe(peer.until)),
+              },
+            }),
       };
     }
     return entry;
