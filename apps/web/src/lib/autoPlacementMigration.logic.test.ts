@@ -1,4 +1,3 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   type HostResourcesSnapshot,
@@ -30,6 +29,7 @@ function thread(
   return {
     environmentId: SOURCE,
     id: ThreadId.make(id),
+    autoPlaced: true,
     archivedAt: null,
     deletedAt: null,
     handoff: null,
@@ -40,13 +40,6 @@ function thread(
     ...rest,
   };
 }
-
-const autoKeys = (...threads: MigrationThreadShell[]) =>
-  new Set(
-    threads.map((candidate) =>
-      scopedThreadKey({ environmentId: candidate.environmentId, threadId: candidate.id }),
-    ),
-  );
 
 function option(environmentId: EnvironmentId, reason: string | null = null): ThreadHandoffOption {
   return { environmentId, label: environmentId, projectId: null, reason };
@@ -82,11 +75,7 @@ describe("selectAutoPlacedThreadsToMigrate", () => {
         { kind: "subagent" },
       ] as unknown as MigrationThreadShell["pendingBackgroundTasks"],
     });
-    const result = selectAutoPlacedThreadsToMigrate(
-      [idle, running, subagent],
-      SOURCE,
-      autoKeys(idle, running, subagent),
-    );
+    const result = selectAutoPlacedThreadsToMigrate([idle, running, subagent], SOURCE);
     expect(result.idle.map((candidate) => candidate.id)).toEqual(["auto-idle"]);
     // A running turn is never cut off: those threads wait for it to end.
     expect(result.busy.map((candidate) => candidate.id)).toEqual(["auto-running", "auto-subagent"]);
@@ -94,12 +83,13 @@ describe("selectAutoPlacedThreadsToMigrate", () => {
 
   it("leaves threads the user pinned to the machine where they are", () => {
     const auto = thread("auto");
-    const pinned = thread("pinned");
-    const pinnedRunning = thread("pinned-running", { running: true });
+    const pinned = thread("pinned", { autoPlaced: false });
+    const pinnedRunning = thread("pinned-running", { autoPlaced: false, running: true });
+    // Threads from servers or clients that predate the flag read as pinned.
+    const { autoPlaced: _autoPlaced, ...unmarked } = thread("unmarked");
     const result = selectAutoPlacedThreadsToMigrate(
-      [auto, pinned, pinnedRunning],
+      [auto, pinned, pinnedRunning, unmarked],
       SOURCE,
-      autoKeys(auto),
     );
     expect(result.idle.map((candidate) => candidate.id)).toEqual(["auto"]);
     expect(result.busy).toEqual([]);
@@ -129,7 +119,6 @@ describe("selectAutoPlacedThreadsToMigrate", () => {
     const result = selectAutoPlacedThreadsToMigrate(
       [elsewhere, archived, deleted, moving, retry],
       SOURCE,
-      autoKeys(elsewhere, archived, deleted, moving, retry),
     );
     // A failed move can be tried again.
     expect(result.idle.map((candidate) => candidate.id)).toEqual(["retry"]);

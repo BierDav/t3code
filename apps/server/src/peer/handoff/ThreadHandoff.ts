@@ -428,6 +428,8 @@ const make = Effect.gen(function* () {
             (packed === undefined
               ? "This thread was moved here with its conversation. Continue where it left off."
               : DEFAULT_CONTINUATION),
+          // Auto put it on this machine, so turning Auto off for the next one moves it again.
+          ...(thread.autoPlaced === true ? { autoPlaced: true } : {}),
           ...(packed === undefined || attachmentId === undefined
             ? {}
             : {

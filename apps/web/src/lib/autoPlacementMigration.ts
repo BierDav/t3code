@@ -13,11 +13,6 @@ import type {
 } from "@t3tools/contracts";
 import { msg, part, plural } from "gt-react";
 
-import {
-  forgetThreadAutoPlaced,
-  markThreadAutoPlaced,
-  readAutoPlacedThreadKeys,
-} from "../autoPlacedThreadStore";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { getClientSettings } from "../hooks/useSettings";
 import { m } from "../i18n/messages";
@@ -41,8 +36,6 @@ type MoveOutcome =
 
 /** Threads waiting for their turn to end before they leave the machine Auto was turned off for. */
 const waiting = new Map<string, ScopedThreadRef>();
-/** Moves under way, so the thread keeps its Auto mark on the machine it lands on. */
-const departing = new Map<string, ScopedThreadRef>();
 const inProgress = new Set<string>();
 let stopWatching: (() => void) | null = null;
 
@@ -95,9 +88,7 @@ async function moveThread(ref: ScopedThreadRef): Promise<MoveOutcome> {
   const target = pickMigrationTarget(candidates, { ...filter, resources, now: Date.now() });
   if (target === null) return { kind: "no-target" };
 
-  const key = scopedThreadKey(ref);
-  departing.set(key, ref);
-  ensureWatching();
+  // The server carries the thread's Auto mark to the thread the move creates there.
   const started = await runAtomCommand(
     appAtomRegistry,
     threadHandoffEnvironment.start,
@@ -108,23 +99,11 @@ async function moveThread(ref: ScopedThreadRef): Promise<MoveOutcome> {
     { reportFailure: false },
   );
   if (started._tag === "Failure") {
-    departing.delete(key);
-    stopWatchingWhenIdle();
     if (isAtomCommandInterrupted(started)) return { kind: "failed", message: null };
     const error = squashAtomCommandFailure(started);
     return { kind: "failed", message: error instanceof Error ? error.message : null };
   }
-  if (started.value.state === "departed") {
-    carryAutoPlacement(ref, scopeThreadRef(started.value.environmentId, started.value.threadId));
-  }
   return { kind: "moving", target };
-}
-
-function carryAutoPlacement(from: ScopedThreadRef, to: ScopedThreadRef) {
-  departing.delete(scopedThreadKey(from));
-  forgetThreadAutoPlaced(from);
-  markThreadAutoPlaced(to);
-  stopWatchingWhenIdle();
 }
 
 function threadLabel(ref: ScopedThreadRef): string {
@@ -162,7 +141,7 @@ function processWaiting() {
     if (
       thread === null ||
       thread.deletedAt !== null ||
-      !readAutoPlacedThreadKeys().has(key) ||
+      thread.autoPlaced !== true ||
       isAvailableForAuto(getClientSettings().loadBalancingWeights, ref.environmentId)
     ) {
       waiting.delete(key);
@@ -180,29 +159,16 @@ function processWaiting() {
   }
 }
 
-/** A move that finishes after `start` returns lands under a new thread id on the target. */
-function processDeparting() {
-  for (const ref of departing.values()) {
-    const handoff = readThreadShell(ref)?.handoff;
-    if (handoff?.state === "departed") {
-      carryAutoPlacement(ref, scopeThreadRef(handoff.environmentId, handoff.threadId));
-    } else if (handoff?.state === "failed") {
-      departing.delete(scopedThreadKey(ref));
-    }
-  }
-}
-
 function ensureWatching() {
   if (stopWatching !== null) return;
   stopWatching = subscribeThreadShells(() => {
-    processDeparting();
     processWaiting();
     stopWatchingWhenIdle();
   });
 }
 
 function stopWatchingWhenIdle() {
-  if (waiting.size > 0 || departing.size > 0 || inProgress.size > 0) return;
+  if (waiting.size > 0 || inProgress.size > 0) return;
   stopWatching?.();
   stopWatching = null;
 }
@@ -213,11 +179,7 @@ function stopWatchingWhenIdle() {
  * that machine stay. A thread mid-turn moves once the turn ends, so no running turn is cut off.
  */
 export async function migrateAutoPlacedThreads(sourceEnvironmentId: EnvironmentId): Promise<void> {
-  const { idle, busy } = selectAutoPlacedThreadsToMigrate(
-    readThreadShells(),
-    sourceEnvironmentId,
-    readAutoPlacedThreadKeys(),
-  );
+  const { idle, busy } = selectAutoPlacedThreadsToMigrate(readThreadShells(), sourceEnvironmentId);
   if (idle.length === 0 && busy.length === 0) return;
 
   for (const thread of busy) {
