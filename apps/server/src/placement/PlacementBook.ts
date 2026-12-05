@@ -1,8 +1,8 @@
 import type {
   ModelSelection,
+  PlacementCooldown,
   PlacementMove,
   PlacementProfileDecision,
-  PrismConnectionStatus,
   ProjectId,
   ServerProvider,
   ServerSettings,
@@ -11,15 +11,11 @@ import type {
 import {
   placementAcceptsNewWork,
   placementEntryKey,
-  placementSelectionOutOfUsage,
-  selectionRunnable,
   type PlacementLoad,
   rankPlacementProfile,
 } from "@t3tools/shared/placement";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Effect from "effect/Effect";
-import * as SubscriptionRef from "effect/SubscriptionRef";
 
 const HOUR = 3_600_000;
 /** How far back session readings count toward an account's burn rate. */
@@ -27,8 +23,8 @@ const BURN_WINDOW_MS = 45 * 60_000;
 const MIN_BURN_SPAN_MS = 10 * 60_000;
 const RECENT_BURN_WINDOW_MS = 15 * 60_000;
 const MAX_MOVES = 50;
-/** How long a remote placement provider's ranking stays authoritative before local fallback. */
-export const REMOTE_DECISION_TTL_MS = 2 * 60_000;
+/** No cooldown a linked environment reports is kept for longer than this. */
+const MAX_PEER_COOLDOWN_MS = 8 * 24 * HOUR;
 
 interface Sample {
   readonly at: number;
@@ -47,10 +43,14 @@ export interface PlacementBook {
   readonly samples: Map<string, Sample[]>;
   readonly burn: Map<string, number>;
   readonly moves: PlacementMove[];
+  /** Accounts a provider refused here, until their reset. */
   readonly limitedUntilByAccount: Map<string, number>;
-  readonly remoteDecisions: Map<string, PlacementProfileDecision>;
-  remoteCheckedAt: number;
-  readonly prismConnection: SubscriptionRef.SubscriptionRef<PrismConnectionStatus | null>;
+  /** Of those, the ones whose provider named no reset, so their end is a guess. */
+  readonly guessedLimitAccounts: Set<string>;
+  /** Accounts this server's usage readings show spent, until their reset; replaced every sweep. */
+  spentUntilByAccount: Map<string, number>;
+  /** Accounts linked environments report refused or spent, until their reset. */
+  readonly peerLimitedUntilByAccount: Map<string, number>;
   checkedAt: number;
 }
 
@@ -62,9 +62,9 @@ export function makePlacementBook(): PlacementBook {
     burn: new Map(),
     moves: [],
     limitedUntilByAccount: new Map(),
-    remoteDecisions: new Map(),
-    remoteCheckedAt: 0,
-    prismConnection: Effect.runSync(SubscriptionRef.make<PrismConnectionStatus | null>(null)),
+    guessedLimitAccounts: new Set(),
+    spentUntilByAccount: new Map(),
+    peerLimitedUntilByAccount: new Map(),
     checkedAt: 0,
   };
 }
@@ -131,27 +131,16 @@ export function recordMove(book: PlacementBook, move: PlacementMove) {
   book.moves.length = Math.min(book.moves.length, MAX_MOVES);
 }
 
-export function recordRemoteDecisions(
-  book: PlacementBook,
-  decisions: ReadonlyArray<PlacementProfileDecision>,
-  nowMs: number,
-) {
-  book.remoteDecisions.clear();
-  for (const decision of decisions) {
-    book.remoteDecisions.set(decision.id, decision);
-  }
-  book.remoteCheckedAt = nowMs;
-}
-
 // Gateway Codex and Claude expose several models per named account on one
 // instance. Antigravity pools can have separate limits for each routed model.
-function rejectionKey(selection: ModelSelection) {
+// Linked environments compare these keys, so they name the account the same way everywhere.
+export function placementCooldownKey(selection: Pick<ModelSelection, "instanceId" | "model">) {
   const slash = selection.model.indexOf("/");
   const account =
     (selection.instanceId === "codex" || selection.instanceId === "claudeAgent") && slash > 0
       ? selection.model.slice(0, slash)
       : selection.model;
-  return placementEntryKey({ instanceId: selection.instanceId, model: account });
+  return `${selection.instanceId}/${account}`;
 }
 
 export function recordPlacementLimit(
@@ -160,17 +149,63 @@ export function recordPlacementLimit(
   failedAt: number,
   reportedReset: number,
 ) {
-  const until =
-    Number.isFinite(reportedReset) && reportedReset > failedAt
-      ? reportedReset
-      : failedAt + 10 * 60_000;
-  const key = rejectionKey(selection);
-  book.limitedUntilByAccount.set(key, Math.max(book.limitedUntilByAccount.get(key) ?? 0, until));
+  const reported = Number.isFinite(reportedReset) && reportedReset > failedAt;
+  const until = reported ? reportedReset : failedAt + 10 * 60_000;
+  const key = placementCooldownKey(selection);
+  if (until <= (book.limitedUntilByAccount.get(key) ?? 0)) return;
+  book.limitedUntilByAccount.set(key, until);
+  if (reported) book.guessedLimitAccounts.delete(key);
+  else book.guessedLimitAccounts.add(key);
 }
 
 export function placementLimitedUntil(book: PlacementBook, selection: ModelSelection, now: number) {
-  const reset = book.limitedUntilByAccount.get(rejectionKey(selection)) ?? 0;
+  const reset = book.limitedUntilByAccount.get(placementCooldownKey(selection)) ?? 0;
   return reset > now ? reset : null;
+}
+
+function peerLimitedUntil(book: PlacementBook, selection: ModelSelection, now: number) {
+  const reset = book.peerLimitedUntilByAccount.get(placementCooldownKey(selection)) ?? 0;
+  return reset > now ? reset : null;
+}
+
+/** Keeps what a linked environment reports, never past MAX_PEER_COOLDOWN_MS from now. */
+export function recordPeerCooldowns(
+  book: PlacementBook,
+  cooldowns: ReadonlyArray<PlacementCooldown>,
+  now: number,
+) {
+  for (const [key, until] of book.peerLimitedUntilByAccount) {
+    if (until <= now) book.peerLimitedUntilByAccount.delete(key);
+  }
+  for (const cooldown of cooldowns) {
+    const until = Math.min(DateTime.toEpochMillis(cooldown.until), now + MAX_PEER_COOLDOWN_MS);
+    if (until <= now) continue;
+    const known = book.peerLimitedUntilByAccount.get(cooldown.key) ?? 0;
+    if (until > known) book.peerLimitedUntilByAccount.set(cooldown.key, until);
+  }
+}
+
+/**
+ * Every cooldown this server knows of, its own and those linked environments reported, so an
+ * environment linked to only one of them still hears of the others.
+ */
+export function shareablePlacementCooldowns(
+  book: PlacementBook,
+  now: number,
+): ReadonlyArray<PlacementCooldown> {
+  const merged = new Map<string, number>();
+  for (const source of [
+    book.limitedUntilByAccount,
+    book.spentUntilByAccount,
+    book.peerLimitedUntilByAccount,
+  ]) {
+    for (const [key, until] of source) {
+      if (until > now && until > (merged.get(key) ?? 0)) merged.set(key, until);
+    }
+  }
+  return [...merged]
+    .toSorted(([a], [b]) => a.localeCompare(b))
+    .map(([key, until]) => ({ key, until: DateTime.makeUnsafe(until) }));
 }
 
 export function decideProfile(
@@ -181,56 +216,52 @@ export function decideProfile(
     readonly providers: ReadonlyArray<ServerProvider>;
     readonly now: number;
     readonly projectId?: ProjectId | null;
-    readonly useLocal?: boolean;
   },
 ): PlacementProfileDecision | null {
   const profile = input.settings.placementProfiles[input.profileId];
   if (profile === undefined) return null;
-  const remote =
-    input.useLocal !== true &&
-    book.remoteCheckedAt > 0 &&
-    input.now - book.remoteCheckedAt < REMOTE_DECISION_TTL_MS
-      ? book.remoteDecisions.get(input.profileId)
-      : undefined;
-  const decision =
-    remote ??
-    rankPlacementProfile({
-      id: input.profileId,
-      profile,
-      policy: input.settings.placementPolicy,
-      providers: input.providers,
-      sources: book.sources,
-      now: input.now,
-      load: placementLoad(book),
-      settings: input.settings,
-      ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
-    });
+  const decision = rankPlacementProfile({
+    id: input.profileId,
+    profile,
+    policy: input.settings.placementPolicy,
+    providers: input.providers,
+    sources: book.sources,
+    now: input.now,
+    load: placementLoad(book),
+    settings: input.settings,
+    ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
+  });
   const ranked = decision.ranked.map((entry) => {
+    if (entry.state === "disabled" || entry.state === "unavailable") return entry;
     const reset = placementLimitedUntil(book, entry.selection, input.now);
-    if (reset !== null && entry.state !== "disabled" && entry.state !== "unavailable") {
+    if (reset !== null) {
+      const guessed = book.guessedLimitAccounts.has(placementCooldownKey(entry.selection));
       return {
         ...entry,
         state: "exhausted" as const,
         reason: "The provider rejected a run on this account until its quota resets.",
-        session: { usedPercent: 100, resetsAt: DateTime.formatIso(DateTime.makeUnsafe(reset)) },
+        // A guessed end is no reading; nothing should wait on it as on a known reset.
+        ...(guessed
+          ? {}
+          : {
+              session: {
+                usedPercent: 100,
+                resetsAt: DateTime.formatIso(DateTime.makeUnsafe(reset)),
+              },
+            }),
       };
     }
-    if (remote !== undefined && placementAcceptsNewWork(entry)) {
-      const blocked = selectionRunnable(entry.selection, input);
-      if (blocked !== null) {
-        return { ...entry, state: "unavailable" as const, reason: `Skipped: ${blocked}.` };
-      }
-      if (placementSelectionOutOfUsage(entry.selection, input.providers, book.sources, input.now)) {
-        return {
-          ...entry,
-          state: "exhausted" as const,
-          reason: "The host reports that this account is out of usage.",
-        };
-      }
-      // Older Prism workers did not send the admission flag.
-      if ((entry.session?.usedPercent ?? 0) >= input.settings.placementPolicy.switchAtPercent) {
-        return { ...entry, acceptsNewWork: false };
-      }
+    const peerReset = peerLimitedUntil(book, entry.selection, input.now);
+    if (peerReset !== null && entry.state !== "exhausted") {
+      return {
+        ...entry,
+        state: "exhausted" as const,
+        reason: "A linked environment reports this account is out of usage until its reset.",
+        session: {
+          usedPercent: 100,
+          resetsAt: DateTime.formatIso(DateTime.makeUnsafe(peerReset)),
+        },
+      };
     }
     return entry;
   });
