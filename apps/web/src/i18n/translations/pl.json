@@ -24536,12 +24536,11 @@
   "baef6ea15dbe8221": "Nie udało się przypiąć wątku do tej maszyny",
   "0d45b865b4bf0261": ["Auto · ", ["machine"]],
   "9da6536d88c81f79": "Dodaj profil",
-  "99dc2bc33b72657d": "Konta",
   "02e2a7c04488e413": "Brak profili",
   "c1686e1830394685": "Profile",
   "b34bb790e2673ed6": "Profil",
   "6e183ae25789105c": "Wybierz profil w selektorze modelu albo przekaż go delegowanemu zadaniu.",
-  "9f188131ed79877c": "Próbowane od góry. Profil na liście oznacza w tym miejscu własne konta. Profile nie mogą zawierać siebie nawzajem w pętli.",
   "88ce0bd78f578838": ["Otwórz profil ", ["profile"]],
-  "6440327d4b7f9a57": "Dodaj konto lub profil"
+  "7e467df0d3bba2de": "Próbowane od góry. Profil na liście oznacza w tym miejscu własnych dostawców. Profile nie mogą zawierać siebie nawzajem w pętli.",
+  "1e765590279b89b4": "Dodaj dostawcę"
 }

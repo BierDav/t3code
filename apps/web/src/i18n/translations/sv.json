@@ -22738,12 +22738,11 @@
   "baef6ea15dbe8221": "Det gick inte att fästa tråden vid den här datorn",
   "0d45b865b4bf0261": ["Auto · ", ["machine"]],
   "9da6536d88c81f79": "Lägg till profil",
-  "99dc2bc33b72657d": "Konton",
   "02e2a7c04488e413": "Inga profiler än",
   "c1686e1830394685": "Profiler",
   "b34bb790e2673ed6": "Profil",
   "6e183ae25789105c": "Välj en profil i modellväljaren eller skicka den till en delegerad uppgift.",
-  "9f188131ed79877c": "Provas uppifrån. En profil i listan står för sina egna konton på den platsen. Profiler kan inte inkludera varandra i en slinga.",
   "88ce0bd78f578838": ["Öppna profilen ", ["profile"]],
-  "6440327d4b7f9a57": "Lägg till ett konto eller en profil"
+  "7e467df0d3bba2de": "Prövas uppifrån. En profil i listan står för sina egna leverantörer på den platsen. Profiler kan inte lista varandra i en slinga.",
+  "1e765590279b89b4": "Lägg till en leverantör"
 }
