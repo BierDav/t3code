@@ -285,8 +285,8 @@ function PlacementProfilesSettings() {
                   serverScoped
                   settingKeys={["placementProfiles"]}
                   mixed={mixed}
-                  title={gt`Accounts`}
-                  description={gt`Tried from the top. A profile in the list stands for its own accounts at that place. Profiles cannot list each other in a loop.`}
+                  title={gt`Providers`}
+                  description={gt`Tried from the top. A profile in the list stands for its own providers at that place. Profiles cannot list each other in a loop.`}
                 >
                   <ol className="-mx-3 mt-3 divide-y divide-border/50 border-t border-border/50 sm:-mx-4">
                     {shown.entries.map((entry, index) => {
@@ -385,8 +385,8 @@ function PlacementProfilesSettings() {
                       <PlusIcon className="size-5 shrink-0 p-0.5 text-muted-foreground" />
                       {accountPicker({
                         selection: null,
-                        label: gt`Add an account or profile`,
-                        triggerLabel: gt`Add an account or profile`,
+                        label: gt`Add a provider`,
+                        triggerLabel: gt`Add a provider`,
                         instanceEntries: addEntries,
                         onPick: (selection) =>
                           saveProfiles(

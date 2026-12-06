@@ -22996,12 +22996,11 @@
   "baef6ea15dbe8221": "Impossible d’épingler le fil à cette machine",
   "0d45b865b4bf0261": ["Auto · ", ["machine"]],
   "9da6536d88c81f79": "Ajouter un profil",
-  "99dc2bc33b72657d": "Comptes",
   "02e2a7c04488e413": "Aucun profil pour l’instant",
   "c1686e1830394685": "Profils",
   "b34bb790e2673ed6": "Profil",
   "6e183ae25789105c": "Choisissez un profil dans le sélecteur de modèle, ou passez-le à une tâche déléguée.",
-  "9f188131ed79877c": "Essayés de haut en bas. Un profil dans la liste représente ses propres comptes à cet endroit. Des profils ne peuvent pas s’inclure mutuellement en boucle.",
   "88ce0bd78f578838": ["Ouvrir le profil ", ["profile"]],
-  "6440327d4b7f9a57": "Ajouter un compte ou un profil"
+  "7e467df0d3bba2de": "Essayés de haut en bas. Un profil de la liste représente ses propres fournisseurs à cet endroit. Les profils ne peuvent pas s’inclure mutuellement en boucle.",
+  "1e765590279b89b4": "Ajouter un fournisseur"
 }

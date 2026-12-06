@@ -22588,12 +22588,11 @@
   "baef6ea15dbe8221": "Could not pin the thread to this machine",
   "0d45b865b4bf0261": ["Auto · ", ["machine"]],
   "9da6536d88c81f79": "Add profile",
-  "99dc2bc33b72657d": "Accounts",
   "02e2a7c04488e413": "No profiles yet",
   "c1686e1830394685": "Profiles",
   "b34bb790e2673ed6": "Profile",
   "6e183ae25789105c": "Pick a profile in the model picker, or pass it to a delegated task.",
-  "9f188131ed79877c": "Tried from the top. A profile in the list stands for its own accounts at that place. Profiles cannot list each other in a loop.",
   "88ce0bd78f578838": ["Open profile ", ["profile"]],
-  "6440327d4b7f9a57": "Add an account or profile"
+  "7e467df0d3bba2de": "Tried from the top. A profile in the list stands for its own providers at that place. Profiles cannot list each other in a loop.",
+  "1e765590279b89b4": "Add a provider"
 }

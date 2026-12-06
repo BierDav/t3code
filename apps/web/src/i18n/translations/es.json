@@ -22885,12 +22885,11 @@
   "baef6ea15dbe8221": "No se pudo fijar el hilo a esta máquina",
   "0d45b865b4bf0261": ["Auto · ", ["machine"]],
   "9da6536d88c81f79": "Añadir perfil",
-  "99dc2bc33b72657d": "Cuentas",
   "02e2a7c04488e413": "Aún no hay perfiles",
   "c1686e1830394685": "Perfiles",
   "b34bb790e2673ed6": "Perfil",
   "6e183ae25789105c": "Elige un perfil en el selector de modelos o pásalo a una tarea delegada.",
-  "9f188131ed79877c": "Se prueban de arriba abajo. Un perfil en la lista representa sus propias cuentas en ese lugar. Los perfiles no pueden incluirse entre sí en un bucle.",
   "88ce0bd78f578838": ["Abrir el perfil ", ["profile"]],
-  "6440327d4b7f9a57": "Añadir una cuenta o un perfil"
+  "7e467df0d3bba2de": "Se prueban de arriba abajo. Un perfil de la lista representa sus propios proveedores en esa posición. Los perfiles no pueden incluirse entre sí en bucle.",
+  "1e765590279b89b4": "Añadir un proveedor"
 }

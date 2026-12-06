@@ -22947,12 +22947,11 @@
   "baef6ea15dbe8221": "Der Thread konnte nicht an diesen Rechner angeheftet werden",
   "0d45b865b4bf0261": ["Auto · ", ["machine"]],
   "9da6536d88c81f79": "Profil hinzufügen",
-  "99dc2bc33b72657d": "Konten",
   "02e2a7c04488e413": "Noch keine Profile",
   "c1686e1830394685": "Profile",
   "b34bb790e2673ed6": "Profil",
   "6e183ae25789105c": "Wähle ein Profil in der Modellauswahl oder gib es einer delegierten Aufgabe mit.",
-  "9f188131ed79877c": "Von oben nach unten probiert. Ein Profil in der Liste steht an dieser Stelle für seine eigenen Konten. Profile können sich nicht gegenseitig im Kreis enthalten.",
   "88ce0bd78f578838": ["Profil ", ["profile"], " öffnen"],
-  "6440327d4b7f9a57": "Konto oder Profil hinzufügen"
+  "7e467df0d3bba2de": "Von oben nach unten versucht. Ein Profil in der Liste steht an dieser Stelle für seine eigenen Provider. Profile können sich nicht gegenseitig in einer Schleife auflisten.",
+  "1e765590279b89b4": "Provider hinzufügen"
 }
