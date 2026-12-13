@@ -64,7 +64,7 @@ export interface PlacementEntryDecision {
 export interface PlacementProfileDecision {
   readonly id: PlacementProfileId;
   readonly label: string;
-  /** What a new thread in this profile starts on; null when no entry can run. */
+  /** What a new thread in this profile starts on; null when no entry accepts new work. */
   readonly next: ModelSelection | null;
   /** Entries in the order the scheduler tries them. */
   readonly ranked: ReadonlyArray<PlacementEntryDecision>;
@@ -672,7 +672,41 @@ export function placementAdmission(
   preferred?: ModelSelection,
 ): ModelSelection | null {
   const own = preferred && decision.ranked.find((entry) => sameEntry(entry.selection, preferred));
-  return own && placementAcceptsNewWork(own) ? own.selection : decision.next;
+  if (own && placementAcceptsNewWork(own)) return own.selection;
+  return decision.next ?? placementWaitTarget(decision, preferred);
+}
+
+/** When an entry's spent windows reset; 0 when none is spent, Infinity when that is unknown. */
+function placementRunsAgainAt(entry: PlacementEntryDecision) {
+  let at = 0;
+  for (const window of [entry.session, entry.weekly]) {
+    if (window === undefined || !isUsageSpent(window.usedPercent)) continue;
+    const reset = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+    at = Math.max(at, Number.isFinite(reset) ? reset : Number.POSITIVE_INFINITY);
+  }
+  return at === 0 && entry.state === "exhausted" ? Number.POSITIVE_INFINITY : at;
+}
+
+/**
+ * The entry a turn starts on when no entry accepts new work: `preferred` when it is one, else
+ * the entry that resets first. The turn runs into the usage limit and PlacementWorker resumes
+ * it at the reset. Null when every entry is turned off or unavailable.
+ */
+export function placementWaitTarget(
+  decision: PlacementProfileDecision,
+  preferred?: ModelSelection,
+): ModelSelection | null {
+  const waiting = decision.ranked.filter(
+    (entry) => entry.state !== "disabled" && entry.state !== "unavailable",
+  );
+  const own = preferred && waiting.find((entry) => sameEntry(entry.selection, preferred));
+  if (own) return own.selection;
+  let best: PlacementEntryDecision | undefined;
+  for (const entry of waiting) {
+    if (best === undefined || placementRunsAgainAt(entry) < placementRunsAgainAt(best))
+      best = entry;
+  }
+  return best?.selection ?? null;
 }
 
 /** The profile's entries in the order a new thread tries them, and the one it starts on. */
