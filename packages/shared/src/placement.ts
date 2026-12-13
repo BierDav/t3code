@@ -682,12 +682,13 @@ export function placementAdmission(
 /** When an entry runs again: 0 when it can run now, Infinity when its reset is unknown. */
 function placementRunsAgainAt(entry: PlacementEntryDecision) {
   if (entry.state !== "exhausted") return 0;
-  const spent = [entry.session, entry.weekly].filter(
-    (window) => window !== undefined && isUsageSpent(window.usedPercent),
-  );
-  const resets = [entry.resetsAt, ...spent.map((window) => window?.resetsAt)]
-    .map((reset) => (reset ? Date.parse(reset) : Number.NaN))
-    .filter(Number.isFinite);
+  const at = (reset: string | undefined) => (reset ? Date.parse(reset) : Number.NaN);
+  // Every spent window must reset before the entry runs; one without a known reset is unknown.
+  const spent = [entry.session, entry.weekly]
+    .filter((window) => window !== undefined && isUsageSpent(window.usedPercent))
+    .map((window) => at(window?.resetsAt));
+  if (spent.some((reset) => !Number.isFinite(reset))) return Number.POSITIVE_INFINITY;
+  const resets = [at(entry.resetsAt), ...spent].filter(Number.isFinite);
   return resets.length === 0 ? Number.POSITIVE_INFINITY : Math.max(...resets);
 }
 

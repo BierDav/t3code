@@ -764,6 +764,21 @@ describe("placement provider", () => {
     });
     expect(pooled.next).toBeNull();
     expect(placementAdmission(pooled)).toEqual(david);
+    // A spent weekly window with no reset outweighs a session that resets soon.
+    const unknownWeekly = rank({
+      entries: [
+        { selection: david, enabled: true },
+        { selection: one, enabled: true },
+      ],
+      accounts: [
+        account("claude-david.json", david.model, [
+          { ...windows(100, 0, 72, 1)[0]! },
+          { id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 100 },
+        ]),
+        account("claude-1.json", one.model, windows(100, 20, 72, 4)),
+      ],
+    });
+    expect(placementAdmission(unknownWeekly)).toEqual(one);
     expect(
       placementWaitTarget({
         ...decision,
