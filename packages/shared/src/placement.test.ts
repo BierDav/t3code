@@ -742,6 +742,28 @@ describe("placement provider", () => {
     expect(placementAdmission(decision)).toEqual(david);
     expect(placementAdmission(decision, one)).toEqual(one);
     expect(placementAdmission(decision, alex)).toEqual(david);
+    // A gateway pool can report its reset only in a window without a duration.
+    const pooled = rank({
+      entries: [
+        { selection: one, enabled: true },
+        { selection: david, enabled: true },
+      ],
+      accounts: [
+        account("claude-1.json", one.model, windows(100, 20, 72, 4)),
+        account("claude-david.json", david.model, [
+          {
+            id: "pool",
+            kind: "session",
+            label: "Pool",
+            usedPercent: 100,
+            windowDurationMins: 0,
+            resetsAt: hours(1),
+          },
+        ]),
+      ],
+    });
+    expect(pooled.next).toBeNull();
+    expect(placementAdmission(pooled)).toEqual(david);
     expect(
       placementWaitTarget({
         ...decision,

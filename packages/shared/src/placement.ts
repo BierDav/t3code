@@ -47,6 +47,8 @@ export interface PlacementEntryDecision {
   readonly reason: string;
   readonly session?: PlacementWindowReading;
   readonly weekly?: PlacementWindowReading;
+  /** For an exhausted entry: when the window that spent it resets, which may be neither above. */
+  readonly resetsAt?: string;
   /** Session windows to spare before the weekly reset; absent without a weekly reset time. */
   readonly weeklySlackSessions?: number;
   readonly runningThreads: number;
@@ -562,6 +564,7 @@ function decideEntry(entry: PlacementEntry, input: PlacementRankInput): Placemen
     return {
       ...base,
       ...readings,
+      ...(all.resetsAt ? { resetsAt: all.resetsAt } : {}),
       state: "exhausted",
       reason: `Out of usage${all.resetsAt ? ` until ${all.resetsAt}` : ""}.`,
     };
@@ -676,15 +679,16 @@ export function placementAdmission(
   return decision.next ?? placementWaitTarget(decision, preferred);
 }
 
-/** When an entry's spent windows reset; 0 when none is spent, Infinity when that is unknown. */
+/** When an entry runs again: 0 when it can run now, Infinity when its reset is unknown. */
 function placementRunsAgainAt(entry: PlacementEntryDecision) {
-  let at = 0;
-  for (const window of [entry.session, entry.weekly]) {
-    if (window === undefined || !isUsageSpent(window.usedPercent)) continue;
-    const reset = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
-    at = Math.max(at, Number.isFinite(reset) ? reset : Number.POSITIVE_INFINITY);
-  }
-  return at === 0 && entry.state === "exhausted" ? Number.POSITIVE_INFINITY : at;
+  if (entry.state !== "exhausted") return 0;
+  const spent = [entry.session, entry.weekly].filter(
+    (window) => window !== undefined && isUsageSpent(window.usedPercent),
+  );
+  const resets = [entry.resetsAt, ...spent.map((window) => window?.resetsAt)]
+    .map((reset) => (reset ? Date.parse(reset) : Number.NaN))
+    .filter(Number.isFinite);
+  return resets.length === 0 ? Number.POSITIVE_INFINITY : Math.max(...resets);
 }
 
 /**
