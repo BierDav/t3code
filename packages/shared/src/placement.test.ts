@@ -22,6 +22,7 @@ import {
   placementReturnTarget,
   PLACEMENT_RETURN_IDLE_MS,
   placementAdmission,
+  placementWaitTarget,
   placementCommandProvider,
   placementProfileOfTags,
   placementSelectionOutOfUsage,
@@ -701,7 +702,7 @@ describe("placement provider", () => {
     );
   });
 
-  it("keeps an existing run near reset but refuses new work, including handoffs", () => {
+  it("keeps an existing run near reset and moves no work there", () => {
     const decision = rank({
       entries: [
         { selection: one, enabled: true },
@@ -720,7 +721,33 @@ describe("placement provider", () => {
     expect(placementMoveTarget(decision, one)).toBeNull();
     expect(placementMoveTarget(decision, david)).toBeNull();
     expect(decision.next).toBeNull();
-    expect(placementAdmission(decision, one)).toBeNull();
+    // With no account free a turn still starts, and runs into the limit on its own account.
+    expect(placementAdmission(decision, one)).toEqual(one);
+  });
+
+  it("starts new work on the account that resets first when none is free", () => {
+    const decision = rank({
+      entries: [
+        { selection: alex, enabled: false },
+        { selection: one, enabled: true },
+        { selection: david, enabled: true },
+      ],
+      accounts: [
+        account("claude-alex.json", alex.model, windows(0, 0)),
+        account("claude-1.json", one.model, windows(100, 20, 72, 4)),
+        account("claude-david.json", david.model, windows(100, 20, 72, 1)),
+      ],
+    });
+    expect(decision.next).toBeNull();
+    expect(placementAdmission(decision)).toEqual(david);
+    expect(placementAdmission(decision, one)).toEqual(one);
+    expect(placementAdmission(decision, alex)).toEqual(david);
+    expect(
+      placementWaitTarget({
+        ...decision,
+        ranked: decision.ranked.filter((entry) => entry.state === "disabled"),
+      }),
+    ).toBeNull();
   });
 
   it("displays a pending pick of another account as itself", () => {
