@@ -72,7 +72,7 @@ export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
 ## T3 Code browser
 
-For requested browser work use the shared browser. Call \`preview_status\` first and \`preview_open\` if no tab is available. Follow the tool's recovery rules.
+For requested browser work use the shared browser. Call \`preview_status\` first and \`preview_open\` if no tab is available. If tools are absent or preview_status allows switching, quote any error before switching.
 `;
 
 const T3_CODE_DEVICE_TOOLS = ["device_list", "device_open", "device_screenshot", "device_close"];
